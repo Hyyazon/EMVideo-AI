@@ -3,6 +3,7 @@ package com.hyya.emvideoai.mapper;
 import com.hyya.emvideoai.domain.pojo.User;
 import lombok.RequiredArgsConstructor;
 import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -10,11 +11,8 @@ import org.springframework.transaction.annotation.Transactional;
 @Transactional // 使用测试方法默认回滚数据
 public class UserMapperTest {
 
-    private final UserMapper userMapper;
-
-    public UserMapperTest(UserMapper userMapper) {
-        this.userMapper = userMapper;
-    }
+    @Autowired
+    private UserMapper userMapper;
 
     @Test
     public void testInsertUser() {
@@ -24,8 +22,8 @@ public class UserMapperTest {
         user.setPassword("password");
         int insert = userMapper.insert(user);
         System.out.println(insert);
-        userMapper.selectById(user.getId());
-        System.out.println(userMapper.selectById(user.getId()).getUsername());
+        User selectedUser = userMapper.selectById(user.getId());
+        System.out.println(selectedUser.getUsername());
     }
 
 
