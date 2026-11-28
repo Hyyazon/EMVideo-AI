@@ -11,6 +11,7 @@ import org.springframework.stereotype.Service;
 
 @Service
 @RequiredArgsConstructor
+// 从数据库加载用户
 public class UserDetailsServiceImpl implements UserDetailsService {
 
     private final UserMapper userMapper;

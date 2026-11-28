@@ -21,7 +21,7 @@ public class MediaVO {
     @Schema(description = "媒体内容类型")
     private String contentType;
 
-    @Schema(description = "视频时长，单位毫秒")
+    @Schema(description = "视频时长，单位毫秒", nullable = true)
     private Long durationMs;
 
     @Schema(description = "资源状态")

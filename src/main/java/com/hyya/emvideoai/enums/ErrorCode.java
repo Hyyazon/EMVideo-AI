@@ -25,6 +25,8 @@ public enum ErrorCode {
 
     UNAUTHORIZED(1005, "未授权", HttpStatus.UNAUTHORIZED),
 
+    MEDIA_NOT_AVAILABLE(2001, "当前视频资源不可用", HttpStatus.CONFLICT),
+
     RESOURCE_NOT_FOUND(
             4004, "请求资源不存在", HttpStatus.NOT_FOUND),
 

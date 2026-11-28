@@ -38,7 +38,7 @@ emvideo:
   jwt:
 #    secret: ${JWT_SECRET}
     secret: 2a10WRAhLZU2dmc5eyVJAzJweAJeZr3wFg08zVIzAEQbyGP9dprq3iK2
-    expiration: 7200000
+    expiration: 720000000
     issuer: EMVideo-AI
   minio:
     endpoint: http://127.0.0.1:9000
