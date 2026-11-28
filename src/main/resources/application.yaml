@@ -1,6 +1,13 @@
+server:
+  port: 8080
+
 spring:
   application:
     name: EMVideo-AI
+  servlet:
+    multipart:
+      max-file-size: 100MB
+      max-request-size: 110MB
 
   datasource:
     url: jdbc:mysql://localhost:3306/emvideo_ai?serverTimezone=Asia/Shanghai&characterEncoding=UTF-8
@@ -12,9 +19,31 @@ spring:
     enabled: true
     locations: classpath:db/migration
 
-server:
-  port: 8080
-
 mybatis-plus:
   configuration:
     map-underscore-to-camel-case: true
+
+springdoc:
+  api-docs:
+    enabled: true
+    path: /v3/api-docs
+
+  swagger-ui:
+    enabled: true
+    path: /swagger-ui.html
+
+  packages-to-scan: com.hyya.emvideoai.controller
+
+emvideo:
+  jwt:
+#    secret: ${JWT_SECRET}
+    secret: 2a10WRAhLZU2dmc5eyVJAzJweAJeZr3wFg08zVIzAEQbyGP9dprq3iK2
+    expiration: 7200000
+    issuer: EMVideo-AI
+  minio:
+    endpoint: http://127.0.0.1:9000
+#    access-key: ${MINIO_ROOT_USER}
+    access-key: root
+#    secret-key: ${MINIO_ROOT_PASSWORD}
+    secret-key: 12345678
+    bucket: emvideo

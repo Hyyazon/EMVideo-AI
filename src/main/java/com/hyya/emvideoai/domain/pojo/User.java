@@ -1,9 +1,10 @@
 package com.hyya.emvideoai.domain.pojo;
 
-import com.baomidou.mybatisplus.annotation.TableField;
+import com.baomidou.mybatisplus.annotation.IdType;
 import com.baomidou.mybatisplus.annotation.TableId;
 import com.baomidou.mybatisplus.annotation.TableName;
 import lombok.Data;
+import lombok.ToString;
 
 import java.time.LocalDateTime;
 
@@ -11,26 +12,20 @@ import java.time.LocalDateTime;
 @TableName("user")
 public class User {
 
-    @TableId(value = "id", type = com.baomidou.mybatisplus.annotation.IdType.AUTO)
-    @TableField("id")
+    @TableId(type = IdType.AUTO)
     private Long id;
 
-    @TableField("username")
     private String username;
 
-    @TableField("password")
+    @ToString.Exclude
     private String password;
 
-    @TableField("status")
     private Integer status;
 
-    @TableField("quota")
     private Integer quota;
 
-    @TableField("create_time")
     private LocalDateTime createTime;
 
-    @TableField("update_time")
     private LocalDateTime updateTime;
 
 }

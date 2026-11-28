@@ -1,7 +1,7 @@
-package com.hyya.emvideoai.mapper;
+package com.hyya.emvideoai;
 
 import com.hyya.emvideoai.domain.pojo.User;
-import lombok.RequiredArgsConstructor;
+import com.hyya.emvideoai.mapper.UserMapper;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
