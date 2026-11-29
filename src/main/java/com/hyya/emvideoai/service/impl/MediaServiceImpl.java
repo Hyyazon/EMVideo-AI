@@ -1,7 +1,6 @@
 package com.hyya.emvideoai.service.impl;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
-import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
 import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.hyya.emvideoai.common.PageResult;
@@ -11,31 +10,33 @@ import com.hyya.emvideoai.domain.vo.MediaVO;
 import com.hyya.emvideoai.enums.ErrorCode;
 import com.hyya.emvideoai.enums.MediaStatus;
 import com.hyya.emvideoai.exception.BusinessException;
+import com.hyya.emvideoai.infrastructure.media.FFprobeService;
+import com.hyya.emvideoai.infrastructure.media.MediaMetadata;
 import com.hyya.emvideoai.mapper.MediaMapper;
 import com.hyya.emvideoai.service.MediaService;
 import com.hyya.emvideoai.service.ObjectStorageService;
+import com.hyya.emvideoai.utils.FileHashUtils;
 import com.hyya.emvideoai.utils.SecurityUtils;
-import io.minio.MinioClient;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.BeanUtils;
+import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
 import org.springframework.web.multipart.MultipartFile;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.time.LocalDateTime;
-import java.util.List;
-import java.util.Locale;
-import java.util.Objects;
-import java.util.UUID;
-import java.util.stream.Collectors;
+import java.util.*;
 
 @Slf4j
 @Service
 @RequiredArgsConstructor
 public class MediaServiceImpl implements MediaService {
 
+    public static final int MAX_DURATION_MS = 1000 * 60 * 5;
     private final MediaMapper mediaMapper;
 
     private final ObjectStorageService objectStorageService;
@@ -45,49 +46,267 @@ public class MediaServiceImpl implements MediaService {
 
     private static final int PLAY_URL_EXPIRY_SECONDS = 300;
 
+    private final FFprobeService fFprobeService;
+
     // 上传视频
     @Override
     public MediaVO upload(MultipartFile file) {
-        // 获取当前用户id
+
         Long userId = SecurityUtils.getCurrentUserId();
-        // 校验文件
+
         validateFile(file);
-        // 生成objectKey
-        String objectKey = "videos/"
-                + userId + "/"
-                + UUID.randomUUID() + ".mp4";
-        // 保存到数据库，状态为上传中
-        // todo 获取视频时长，哈希值
-        Media media = buildMedia(file, userId, objectKey);
-        if (mediaMapper.insert(media) != 1) {
-            throw new BusinessException(ErrorCode.INTERNAL_SERVER_ERROR);
-        }
-        // 上传视频
-        try (InputStream inputStream = file.getInputStream()) {
 
-            objectStorageService.upload(
-                    objectKey,
-                    inputStream,
-                    file.getSize(),
-                    file.getContentType()
-            );
-        } catch (Exception e) {
-            handleUploadFailure(media);
-
-            log.error("视频上传失败，mediaId={}", media.getId(), e);
-            throw new BusinessException(ErrorCode.STORAGE_ERROR);
-        }
-        // 更新数据库状态
-        Media updateMedia = new Media();
-
-        updateMedia.setId(media.getId());
-        updateMedia.setStatus(MediaStatus.AVAILABLE.getCode());
+        Path tempFile = null;
 
         try {
-            if (mediaMapper.updateById(updateMedia) != 1) {
+            // 1. 保存临时文件
+            tempFile = Files.createTempFile("media-", ".mp4");
+            file.transferTo(tempFile);
+
+            // 2. 计算文件哈希
+            String fileHash = FileHashUtils.calculateSha256(tempFile);
+
+            // 3. 提前判断重复文件
+            Media existingMedia = findByFileHash(userId, fileHash);
+
+            if (existingMedia != null) {
+                return handleExistingMedia(existingMedia, tempFile);
+            }
+
+            // 4. 获取并校验媒体信息
+            MediaMetadata metadata =
+                    fFprobeService.probe(tempFile);
+
+            validateMediaMetadata(metadata);
+
+            // 5. 生成 ObjectKey
+            String objectKey = "videos/"
+                    + userId + "/"
+                    + UUID.randomUUID() + ".mp4";
+
+            // 6. 构建媒体记录
+            Media media = buildMedia(file, userId, objectKey);
+
+            media.setFileHash(fileHash);
+            media.setDurationMs(metadata.durationMs());
+            media.setFileSize(Files.size(tempFile));
+            media.setStatus(MediaStatus.UPLOADING.getCode());
+
+            // 7. 插入媒体记录
+            Media conflictMedia = insertMedia(media);
+
+            if (conflictMedia != null) {
+                return handleExistingMedia(conflictMedia, tempFile);
+            }
+
+            // 8. 上传 MinIO
+            uploadToStorage(media, tempFile);
+
+            // 9. 更新媒体状态
+            markMediaAvailable(media);
+
+            // 10. 查询并返回结果
+            Media savedMedia =
+                    mediaMapper.selectById(media.getId());
+
+            if (savedMedia == null) {
                 throw new BusinessException(
                         ErrorCode.INTERNAL_SERVER_ERROR);
             }
+
+            return convertToVO(savedMedia);
+
+        } catch (IOException e) {
+
+            log.error("临时视频文件处理失败", e);
+
+            throw new BusinessException(
+                    ErrorCode.STORAGE_ERROR);
+
+        } finally {
+            deleteTempFile(tempFile);
+        }
+    }
+
+
+
+    // 根据用户id和文件哈希值查询是否有重复文件
+    private Media findByFileHash(Long userId, String fileHash){
+        LambdaQueryWrapper<Media> queryWrapper = new LambdaQueryWrapper<Media>()
+                .eq(Media::getUserId, userId)
+                .eq(Media::getFileHash, fileHash);
+
+        return mediaMapper.selectOne(queryWrapper);
+    }
+
+    // 处理已经存在的媒体
+    private MediaVO handleExistingMedia(
+            Media media, Path tempFile) {
+
+        Integer status = media.getStatus();
+
+        // 已经上传成功，直接返回
+        if (Objects.equals(
+                status, MediaStatus.AVAILABLE.getCode())) {
+
+            return convertToVO(media);
+        }
+
+        // 正在上传
+        if (Objects.equals(
+                status, MediaStatus.UPLOADING.getCode())) {
+
+            throw new BusinessException(
+                    ErrorCode.MEDIA_UPLOADING);
+        }
+
+        // 上一次上传失败
+        if (Objects.equals(
+                status, MediaStatus.FAILED.getCode())) {
+
+            // 重试机制
+            return retryUpload(media, tempFile);
+        }
+
+        // 正在删除
+        if (Objects.equals(
+                status, MediaStatus.DELETING.getCode())) {
+
+            throw new BusinessException(
+                    ErrorCode.MEDIA_DELETING);
+        }
+
+        // 未知状态
+        log.error("未知媒体状态，mediaId={}, status={}",
+                media.getId(), status);
+
+        throw new BusinessException(
+                ErrorCode.INTERNAL_SERVER_ERROR);
+    }
+
+    private MediaVO retryUpload(
+            Media media, Path tempFile) {
+        // 保存旧objectKey并生成新的objectKey
+        String oldObjectKey = media.getObjectKey();
+        String newObjectKey = "videos/"
+                + media.getUserId() + "/"
+                + UUID.randomUUID() + ".mp4";
+        // 执行条件更新，确保更新的是旧objectKey对应的记录
+        LambdaUpdateWrapper<Media> updateWrapper = new LambdaUpdateWrapper<Media>()
+                .eq(Media::getId, media.getId())
+                .eq(Media::getUserId, media.getUserId())
+                .eq(Media::getObjectKey, oldObjectKey)
+                .eq(Media::getStatus, MediaStatus.FAILED.getCode())
+                .set(Media::getStatus, MediaStatus.UPLOADING.getCode())
+                .set(Media::getObjectKey, newObjectKey);
+        if(mediaMapper.update(null, updateWrapper) != 1){
+            throw new BusinessException(
+                    ErrorCode.INTERNAL_SERVER_ERROR);
+        }
+        // 同步当前 Java 对象
+        media.setObjectKey(newObjectKey);
+        media.setStatus(MediaStatus.UPLOADING.getCode());
+        // 尝试删除旧文件
+        try {
+            objectStorageService.delete(oldObjectKey);
+        } catch (Exception e) {
+            log.warn("旧媒体对象清理失败，mediaId={}, objectKey={}",
+                    media.getId(), oldObjectKey, e);
+        }
+        // 上传新的文件
+        uploadToStorage(media, tempFile);
+        // 更新数据库状态
+        markMediaAvailable(media);
+        // 重新查询媒体记录
+        Media savedMedia =
+                mediaMapper.selectById(media.getId());
+        if (savedMedia == null) {
+            throw new BusinessException(
+                    ErrorCode.INTERNAL_SERVER_ERROR);
+        }
+        // 返回媒体记录
+        return convertToVO(savedMedia);
+    }
+
+    // 插入媒体记录到数据库
+    private Media insertMedia(Media media) {
+        try {
+
+            if (mediaMapper.insert(media) != 1) {
+                throw new BusinessException(
+                        ErrorCode.INTERNAL_SERVER_ERROR);
+            }
+            return null;
+
+        } catch (DuplicateKeyException e) {
+
+            Media existingMedia = findByFileHash(
+                    media.getUserId(),
+                    media.getFileHash()
+            );
+
+            if (existingMedia != null) {
+                return existingMedia;
+            }
+
+            log.error(
+                    "媒体记录插入发生唯一键冲突，userId={}, fileHash={}",
+                    media.getUserId(),
+                    media.getFileHash(),
+                    e
+            );
+
+            throw new BusinessException(
+                    ErrorCode.DATA_CONFLICT);
+        }
+    }
+
+    // 上传视频到存储服务
+    private void uploadToStorage(Media media, Path tempFile) {
+
+        try (InputStream inputStream =
+                     Files.newInputStream(tempFile)) {
+
+            objectStorageService.upload(
+                    media.getObjectKey(),
+                    inputStream,
+                    media.getFileSize(),
+                    "video/mp4"
+            );
+
+        } catch (Exception e) {
+
+            handleUploadFailure(media);
+            log.error(
+                    "视频上传失败，mediaId={}",
+                    media.getId(),
+                    e
+            );
+            throw new BusinessException(
+                    ErrorCode.STORAGE_ERROR);
+        }
+    }
+
+    // 标记媒体为可用状态
+    private void markMediaAvailable(Media media) {
+
+        try {
+
+            LambdaUpdateWrapper<Media> updateWrapper =
+                    new LambdaUpdateWrapper<Media>()
+                            .eq(Media::getId, media.getId())
+                            .eq(Media::getUserId, media.getUserId())
+                            .eq(Media::getStatus, MediaStatus.UPLOADING.getCode())
+                            .eq(Media::getObjectKey, media.getObjectKey())
+                            .set(Media::getStatus,
+                                    MediaStatus.AVAILABLE.getCode());
+
+            if (mediaMapper.update(null, updateWrapper) != 1) {
+
+                throw new BusinessException(
+                        ErrorCode.INTERNAL_SERVER_ERROR);
+            }
+
         } catch (Exception e) {
 
             log.error(
@@ -96,15 +315,45 @@ public class MediaServiceImpl implements MediaService {
                     media.getObjectKey(),
                     e
             );
-            throw new BusinessException(ErrorCode.INTERNAL_SERVER_ERROR);
-        }
-        // 返回视频信息
-        Media savedMedia = mediaMapper.selectById(media.getId());
-        if (savedMedia == null) {
+
             throw new BusinessException(
                     ErrorCode.INTERNAL_SERVER_ERROR);
         }
-        return convertToVO(savedMedia);
+    }
+
+    // 删除临时文件
+    private void deleteTempFile(Path tempFile) {
+
+        if (tempFile == null) {
+            return;
+        }
+
+        try {
+            Files.deleteIfExists(tempFile);
+        } catch (IOException e) {
+            log.warn("临时文件删除失败，path={}", tempFile, e);
+        }
+    }
+
+
+    // 校验视频信息
+    private void validateMediaMetadata(MediaMetadata mediaMetadata) {
+        // 校验媒体格式
+        boolean supportedFormat = Arrays.asList(
+                mediaMetadata.formatName().split(",")
+        ).contains("mp4");
+        if (!supportedFormat) {
+            throw new BusinessException(ErrorCode.INVALID_FILE_FORMAT);
+        }
+        // 校验视频流，允许没有音轨的视频上传
+        if (!mediaMetadata.hasVideo()) {
+            throw new BusinessException(
+                    ErrorCode.INVALID_FILE_NO_VIDEO_STREAM);
+        }
+        // 校验视频时长
+        if (mediaMetadata.durationMs() > MAX_DURATION_MS) {
+            throw new BusinessException(ErrorCode.INVALID_FILE_DURATION);
+        }
     }
 
     // 视频分页查询
@@ -295,9 +544,7 @@ public class MediaServiceImpl implements MediaService {
 
     // 构建媒体记录
     private Media buildMedia(
-            MultipartFile file,
-            Long userId,
-            String objectKey){
+            MultipartFile file, Long userId, String objectKey){
         Media media = new Media();
         media.setUserId(userId);
         media.setMediaName(file.getOriginalFilename());
@@ -310,30 +557,36 @@ public class MediaServiceImpl implements MediaService {
 
     // 上传失败后的处理
     private void handleUploadFailure(Media media) {
-        // 尝试清理 MinIO 中可能残留的文件
+
+        // 清理本次上传可能残留的对象
         try {
+
             objectStorageService.delete(
                     media.getObjectKey());
 
         } catch (Exception e) {
-            log.error("残留文件清理失败，objectKey={}",
-                    media.getObjectKey(), e);
+
+            log.error("残留文件清理失败，objectKey={}", media.getObjectKey(), e);
         }
-        // 尝试更新数据库状态
+
+        // 仅更新属于本次上传尝试的记录
         try {
-            Media updateMedia = new Media();
 
-            updateMedia.setId(media.getId());
-            updateMedia.setStatus(
-                    MediaStatus.FAILED.getCode());
+            LambdaUpdateWrapper<Media> updateWrapper =
+                    new LambdaUpdateWrapper<Media>()
+                            .eq(Media::getId, media.getId())
+                            .eq(Media::getUserId, media.getUserId())
+                            .eq(Media::getObjectKey, media.getObjectKey())
+                            .eq(Media::getStatus, MediaStatus.UPLOADING.getCode())
+                            .set(Media::getStatus, MediaStatus.FAILED.getCode());
 
-            if (mediaMapper.updateById(updateMedia) != 1) {
-                log.error("失败状态更新未生效，mediaId={}",
-                        media.getId());
+            if (mediaMapper.update(null, updateWrapper) != 1) {
+                log.warn("失败状态更新未生效，mediaId={}, objectKey={}", media.getId(), media.getObjectKey());
             }
+
         } catch (Exception e) {
-            log.error("失败状态更新异常，mediaId={}",
-                    media.getId(), e);
+            log.error("失败状态更新异常，mediaId={}", media.getId(), e
+            );
         }
     }
 
