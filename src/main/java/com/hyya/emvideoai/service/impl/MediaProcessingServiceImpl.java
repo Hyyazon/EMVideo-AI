@@ -33,10 +33,11 @@ public class MediaProcessingServiceImpl implements MediaProcessingService {
         if (!semaphore.tryAcquire()){
             throw new BusinessException(ErrorCode.SERVER_BUSY);
         }
-        // 尝试创建本地临时文件
+
+        // 尝试创建本地临时文件获取视频
         Path tempFile = null;
         try {
-            // 创建临时视频文件
+
             tempFile = Files.createTempFile("video-", ".mp4");
             // 下载视频
             try(InputStream inputStream = objectStorageService.download(objectKey)){
@@ -44,10 +45,14 @@ public class MediaProcessingServiceImpl implements MediaProcessingService {
             }
             // 提取音频
             ffmpegService.extractAudio(tempFile, audioPath);
+
         } catch (IOException e){
+
             log.error("临时视频文件处理失败，objectKey={}", objectKey, e);
             throw new BusinessException(ErrorCode.INTERNAL_SERVER_ERROR);
+
         } finally {
+
             // 删除临时文件并释放许可证
             try {
                 if (tempFile != null) {
@@ -58,6 +63,7 @@ public class MediaProcessingServiceImpl implements MediaProcessingService {
             } finally {
                 semaphore.release();
             }
+
         }
     }
 

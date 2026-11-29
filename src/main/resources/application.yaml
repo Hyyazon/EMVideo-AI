@@ -47,3 +47,11 @@ emvideo:
 #    secret-key: ${MINIO_ROOT_PASSWORD}
     secret-key: 12345678
     bucket: emvideo
+
+ai:
+  siliconflow:
+    base-url: https://api.siliconflow.cn/v1
+    api-key: ${SILICONFLOW_API_KEY}
+    asr-model: Qwen/Qwen3-ASR-1.7B
+    connect-timeout: 10s
+    read-timeout: 120s
