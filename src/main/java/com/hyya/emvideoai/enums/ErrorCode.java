@@ -85,6 +85,19 @@ public enum ErrorCode {
     ASR_INVALID_AUDIO(
             3005, "音频文件无效", HttpStatus.BAD_REQUEST),
 
+    // ==================== LLM 大语言模型 4xxx ====================
+
+    LLM_REQUEST_FAILED(4001, "大语言模型调用失败", HttpStatus.BAD_GATEWAY),
+
+    LLM_RATE_LIMITED(4002, "大语言模型服务暂时繁忙", HttpStatus.SERVICE_UNAVAILABLE),
+
+    LLM_TIMEOUT(4003, "大语言模型调用超时", HttpStatus.GATEWAY_TIMEOUT),
+
+    LLM_INVALID_RESPONSE(4004, "大语言模型响应异常", HttpStatus.BAD_GATEWAY),
+
+    LLM_INVALID_INPUT(4005, "模型输入文本无效", HttpStatus.BAD_REQUEST),
+
+    LLM_INPUT_TOO_LONG(4006, "模型输入文本超出长度限制", HttpStatus.BAD_REQUEST),
 
     // ==================== 系统与基础设施 5xxx ====================
 
@@ -94,11 +107,23 @@ public enum ErrorCode {
     STORAGE_ERROR(
             5001, "对象存储操作失败", HttpStatus.INTERNAL_SERVER_ERROR),
 
+    // ==================== 语音转文字 6xxx ====================
+
+    NO_VALID_TRANSCRIPT(6001, "视频中未识别到有效语音内容", HttpStatus.UNPROCESSABLE_ENTITY),
+
 
     // ==================== 资源限制 7xxx ====================
 
     SERVER_BUSY(
-            7001, "服务器繁忙", HttpStatus.SERVICE_UNAVAILABLE);
+            7001, "服务器繁忙", HttpStatus.SERVICE_UNAVAILABLE),
+
+    TASK_STATE_CONFLICT(7002, "任务状态冲突", HttpStatus.CONFLICT),
+
+    TASK_NOT_RETRYABLE(7003, "任务不可重试", HttpStatus.CONFLICT),
+
+    TASK_RETRY_LIMIT_EXCEEDED(7004, "任务重试次数超出限制", HttpStatus.CONFLICT),
+
+    ACTIVE_TASK_EXISTS(7005, "存在未完成的任务", HttpStatus.CONFLICT);
 
 
     private final int code;

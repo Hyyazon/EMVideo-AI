@@ -2,6 +2,7 @@ package com.hyya.emvideoai.config;
 
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotNull;
+import jakarta.validation.constraints.Positive;
 import lombok.Data;
 import lombok.ToString;
 import org.springframework.boot.context.properties.ConfigurationProperties;
@@ -31,4 +32,23 @@ public class SiliconFlowProperties {
 
     @NotNull
     private Duration readTimeout;
+
+    @NotBlank
+    private String llmModel;
+
+    @NotNull
+    private Double llmTemperature;
+
+    @NotNull
+    @Positive
+    private Integer llmMaxTokens;
+
+    @NotNull
+    private Duration llmTimeout;
+
+    @NotNull
+    private Boolean llmLogRequests;
+
+    @NotNull
+    private Boolean llmLogResponses;
 }

@@ -27,6 +27,11 @@ public class MediaProcessingServiceImpl implements MediaProcessingService {
 
     private final Semaphore semaphore = new Semaphore(3);
 
+    /**
+     * 准备音频
+     * @param objectKey 对象存储中的视频文件路径
+     * @param audioPath 音频文件保存路径
+     */
     @Override
     public void prepareAudio(String objectKey, Path audioPath) {
         // 尝试获取许可证

@@ -1,6 +1,7 @@
 package com.hyya.emvideoai;
 
 import com.hyya.emvideoai.config.SiliconFlowProperties;
+import com.hyya.emvideoai.domain.dto.VideoAnalysisResult;
 import com.hyya.emvideoai.service.AnalysisService;
 import com.hyya.emvideoai.utils.SecurityUtils;
 import org.junit.jupiter.api.Test;
@@ -11,6 +12,7 @@ import org.springframework.boot.test.context.SpringBootTest;
 
 import java.util.Objects;
 
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 
 @SpringBootTest
@@ -58,6 +60,41 @@ class AnalysisServiceTest {
 
             System.out.println("语音识别结果：");
             System.out.println(text);
+        }
+    }
+
+    @Test
+    void testAnalyzeMedia() {
+
+        try (MockedStatic<SecurityUtils> securityUtils =
+                     Mockito.mockStatic(SecurityUtils.class)) {
+
+            securityUtils.when(SecurityUtils::getCurrentUserId)
+                    .thenReturn(3L);
+
+            VideoAnalysisResult result =
+                    analysisService.analyzeMedia(5L);
+
+            assertNotNull(result);
+            assertFalse(result.transcript().isBlank());
+            assertNotNull(result.summary());
+            assertFalse(result.summary().summary().isBlank());
+            assertNotNull(result.summary().keywords());
+            assertNotNull(result.summary().keyPoints());
+
+            System.out.println("媒体ID：" + result.mediaId());
+
+            System.out.println("原始转录：");
+            System.out.println(result.transcript());
+
+            System.out.println("视频摘要：");
+            System.out.println(result.summary().summary());
+
+            System.out.println("关键词：");
+            System.out.println(result.summary().keywords());
+
+            System.out.println("知识点：");
+            System.out.println(result.summary().keyPoints());
         }
     }
 }

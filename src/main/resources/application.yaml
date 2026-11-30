@@ -11,7 +11,7 @@ spring:
 
   datasource:
     url: jdbc:mysql://localhost:3306/emvideo_ai?serverTimezone=Asia/Shanghai&characterEncoding=UTF-8
-    username: emvideo
+    username: root
     password: ${MYSQL_PASSWORD}
     driver-class-name: com.mysql.cj.jdbc.Driver
 
@@ -42,16 +42,22 @@ emvideo:
     issuer: EMVideo-AI
   minio:
     endpoint: http://127.0.0.1:9000
-#    access-key: ${MINIO_ROOT_USER}
-    access-key: root
-#    secret-key: ${MINIO_ROOT_PASSWORD}
-    secret-key: 12345678
+    access-key: ${MINIO_ROOT_USER}
+    secret-key: ${MINIO_ROOT_PASSWORD}
     bucket: emvideo
 
 ai:
   siliconflow:
+#    语音模型
     base-url: https://api.siliconflow.cn/v1
     api-key: ${SILICONFLOW_API_KEY}
     asr-model: Qwen/Qwen3-ASR-1.7B
     connect-timeout: 10s
     read-timeout: 120s
+#    大语言模型
+    llm-model: deepseek-ai/DeepSeek-V4.1-Flash
+    llm-temperature: 0.3
+    llm-max-tokens: 1024
+    llm-timeout: 120s
+    llm-log-requests: false
+    llm-log-responses: false

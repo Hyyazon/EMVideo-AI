@@ -1,6 +1,12 @@
 package com.hyya.emvideoai.config;
 
+import com.hyya.emvideoai.ai.VideoAssistant;
+import dev.langchain4j.model.chat.ChatModel;
+import dev.langchain4j.model.openai.OpenAiChatModel;
+import dev.langchain4j.service.AiServices;
 import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.http.HttpHeaders;
@@ -11,6 +17,7 @@ import org.springframework.web.client.RestClient;
 import java.net.http.HttpClient;
 import java.time.Duration;
 
+@Slf4j
 @Configuration
 @RequiredArgsConstructor
 public class SiliconFlowConfig {
@@ -40,4 +47,30 @@ public class SiliconFlowConfig {
                 .defaultHeader(HttpHeaders.AUTHORIZATION, "Bearer " + apiKey)
                 .build();
     }
+
+    @Bean("siliconFlowChatModel")
+    public ChatModel siliconFlowChatModel() {
+        return OpenAiChatModel.builder()
+                .baseUrl(properties.getBaseUrl())
+                .apiKey(properties.getApiKey())
+                .modelName(properties.getLlmModel())
+                .maxTokens(properties.getLlmMaxTokens())
+                .timeout(properties.getLlmTimeout())
+                .temperature(properties.getLlmTemperature())
+                .maxRetries(0)
+                .logRequests(properties.getLlmLogRequests())
+                .logResponses(properties.getLlmLogRequests())
+                .build();
+    }
+
+    @Bean
+    public VideoAssistant videoAssistant(
+            @Qualifier("siliconFlowChatModel")
+            ChatModel chatModel) {
+
+        return AiServices.builder(VideoAssistant.class)
+                .chatModel(chatModel)
+                .build();
+    }
+
 }

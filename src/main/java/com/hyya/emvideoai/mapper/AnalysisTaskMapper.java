@@ -1,0 +1,180 @@
+package com.hyya.emvideoai.mapper;
+
+import com.baomidou.mybatisplus.core.mapper.BaseMapper;
+import com.hyya.emvideoai.domain.pojo.AnalysisTask;
+import org.apache.ibatis.annotations.Mapper;
+import org.apache.ibatis.annotations.Param;
+import org.apache.ibatis.annotations.Select;
+import org.apache.ibatis.annotations.Update;
+
+
+@Mapper
+public interface AnalysisTaskMapper extends BaseMapper<AnalysisTask> {
+
+    /**
+     * 根据媒体ID查询活动任务，并进行行级锁
+     * @param mediaId 媒体ID
+     * @return 活动任务
+     */
+    @Select("""
+        SELECT *
+        FROM analysis_task
+        WHERE active_media_id = #{mediaId}
+        """)
+    AnalysisTask selectActiveTaskForUpdate(
+            @Param("mediaId") Long mediaId
+    );
+
+    /**
+     * 抢占分析任务，即更新任务状态为进行中
+     * @param taskId 任务ID
+     * @return 受影响行数
+     */
+    @Update("""
+        UPDATE analysis_task
+        SET status = 1,
+            start_time = NOW(),
+            finish_time = NULL,
+            execution_version = execution_version + 1
+        WHERE id = #{taskId}
+          AND status = 0
+        """)
+    int claimTask(@Param("taskId") Long taskId);
+
+    /**
+     * 更新任务阶段
+     * @param taskId 任务ID
+     * @param executionVersion 执行版本
+     * @param stage 阶段
+     * @return 受影响行数
+     */
+    @Update("""
+        UPDATE analysis_task
+        SET stage = #{stage}
+        WHERE id = #{taskId}
+          AND status = 1
+          AND execution_version = #{executionVersion}
+        """)
+    int updateStage(
+            @Param("taskId") Long taskId,
+            @Param("executionVersion") Integer executionVersion,
+            @Param("stage") Integer stage
+    );
+
+    /**
+     * 保存转录文本并转为总结阶段
+     * @param taskId 任务ID
+     * @param executionVersion 执行版本
+     * @param transcript 转录文本
+     * @return 受影响行数
+     */
+    @Update("""
+        UPDATE analysis_task
+        SET transcript = #{transcript},
+            stage = 3
+        WHERE id = #{taskId}
+          AND status = 1
+          AND execution_version = #{executionVersion}
+        """)
+    int saveTranscript(
+            @Param("taskId") Long taskId,
+            @Param("executionVersion") Integer executionVersion,
+            @Param("transcript") String transcript
+    );
+
+    /**
+     * 标记任务为成功
+     * @param taskId 任务ID
+     * @param executionVersion 执行版本
+     * @param resultJson 结果JSON
+     * @return 受影响行数
+     */
+    @Update("""
+        UPDATE analysis_task
+        SET status = 2,
+            stage = 4,
+            finish_time = NOW(),
+            result_json = #{resultJson},
+            error_code = null,
+            error_message = null
+        WHERE id = #{taskId}
+          AND status = 1
+          AND execution_version = #{executionVersion}
+        """)
+    int markSucceeded(
+            @Param("taskId") Long taskId,
+            @Param("executionVersion") Integer executionVersion,
+            @Param("resultJson") String resultJson
+    );
+
+    /**
+     * 标记任务为失败
+     * @param taskId 任务ID
+     * @param executionVersion 执行版本
+     * @param errorCode 错误码
+     * @param errorMessage 错误信息
+     * @return 受影响行数
+     */
+    @Update("""
+        UPDATE analysis_task
+        SET status = 3,
+            finish_time = NOW(),
+            error_code = #{errorCode},
+            error_message = #{errorMessage}
+        WHERE id = #{taskId}
+          AND status = 1
+          AND execution_version = #{executionVersion}
+        """)
+    int markFailed(
+            @Param("taskId") Long taskId,
+            @Param("executionVersion") Integer executionVersion,
+            @Param("errorCode") Integer errorCode,
+            @Param("errorMessage") String errorMessage
+    );
+
+    /**
+     * 重试任务
+     * @param taskId 任务ID
+     * @param userId 用户ID
+     * @param executionVersion 执行版本
+     * @param maxRetryCount 最大重试次数
+     * @return 受影响行数
+     */
+    @Update("""
+        UPDATE analysis_task
+        SET status = 0,
+            stage = 0,
+            retry_count = retry_count + 1,
+            execution_version = execution_version + 1,
+            result_json = null,
+            error_code = null,
+            error_message = null,
+            start_time = null,
+            finish_time = null
+        WHERE id = #{taskId}
+          AND status = 3
+          AND user_id = #{userId}
+          AND execution_version = #{executionVersion}
+          AND retry_count < #{maxRetryCount}
+        """)
+    int retryTask(
+            @Param("taskId") Long taskId,
+            @Param("userId") Long userId,
+            @Param("executionVersion") Integer executionVersion,
+            @Param("maxRetryCount") Integer maxRetryCount
+    );
+
+    /**
+     * 查询指定媒体当前的活动分析任务
+     *
+     * @param mediaId 媒体ID
+     * @return 活动任务，不存在则返回 null
+     */
+    @Select("""
+        SELECT *
+        FROM analysis_task
+        WHERE active_media_id = #{mediaId}
+        """)
+    AnalysisTask selectActiveTask(@Param("mediaId") Long mediaId);
+
+}

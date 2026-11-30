@@ -62,10 +62,19 @@ public class ASRServiceImpl implements ASRService {
         try {
             // 构建请求体
             MultiValueMap<String, Object> body = buildAsrRequestBody(audioPath);
-
             // 发送请求并获取响应
+//            ASRResponse response = restClient.post()
+//                    .uri("/audio/transcriptions")
+//                    .contentType(MediaType.MULTIPART_FORM_DATA)
+//                    .body(body)
+//                    .retrieve()
+//                    .body(ASRResponse.class);
+
             ASRResponse response = restClient.post()
                     .uri("/audio/transcriptions")
+                    // 临时显式添加 API Key
+                    .headers(headers ->
+                            headers.setBearerAuth(properties.getApiKey()))
                     .contentType(MediaType.MULTIPART_FORM_DATA)
                     .body(body)
                     .retrieve()
