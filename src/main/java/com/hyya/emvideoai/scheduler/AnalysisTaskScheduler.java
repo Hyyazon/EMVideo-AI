@@ -4,6 +4,7 @@ import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.hyya.emvideoai.domain.pojo.AnalysisTask;
 import com.hyya.emvideoai.enums.AnalysisTaskStatus;
 import com.hyya.emvideoai.mapper.AnalysisTaskMapper;
+import com.hyya.emvideoai.support.AnalysisSchedulerState;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.core.task.TaskRejectedException;
@@ -24,21 +25,28 @@ public class AnalysisTaskScheduler {
 
     private final AnalysisTaskWorker analysisTaskWorker;
 
+    private final AnalysisSchedulerState schedulerState;
+
     public AnalysisTaskScheduler(
             AnalysisTaskMapper analysisTaskMapper,
             @Qualifier("analysisExecutor")
             ThreadPoolTaskExecutor analysisExecutor,
-            AnalysisTaskWorker analysisTaskWorker) {
+            AnalysisTaskWorker analysisTaskWorker, AnalysisSchedulerState schedulerState) {
 
         this.analysisTaskMapper = analysisTaskMapper;
         this.analysisExecutor = analysisExecutor;
         this.analysisTaskWorker = analysisTaskWorker;
+        this.schedulerState = schedulerState;
     }
 
     // fixedDelay: 上一次调度结束后，等待1秒再开始下一次调度。这里表示每秒调度一次
     // fixedRate: 每x秒调度一次，无论上一次调度是否完成
-//    @Scheduled(fixedDelay = 1000)
+    @Scheduled(fixedDelay = 10000)
     public void dispatchTasks() {
+
+        if (!schedulerState.isReady()) {
+            return;
+        }
 
         log.info("开始调度任务");
 

@@ -26,6 +26,8 @@ public class AnalysisTask {
 
     private Integer retryCount;
 
+    private Integer recoveryCount;
+
     private Integer executionVersion;
 
     private String transcript;

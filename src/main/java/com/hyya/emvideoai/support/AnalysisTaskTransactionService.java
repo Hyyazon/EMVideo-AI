@@ -31,10 +31,6 @@ public class AnalysisTaskTransactionService {
             return null;
         }
 
-        if (affectedRows > 0) {
-            throw new IllegalStateException("模拟抢占后系统异常");
-        }
-
         // 3：读取任务记录
         AnalysisTask task = analysisTaskMapper.selectById(taskId);
 

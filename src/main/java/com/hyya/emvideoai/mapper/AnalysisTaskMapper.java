@@ -177,4 +177,48 @@ public interface AnalysisTaskMapper extends BaseMapper<AnalysisTask> {
         """)
     AnalysisTask selectActiveTask(@Param("mediaId") Long mediaId);
 
+    /**
+     * 恢复未达到恢复次数上限的任务
+      * @param maxRecoveryCount 恢复次数上限
+      * @return 受影响行数
+     */
+    @Update("""
+        UPDATE analysis_task
+        SET status = 0,
+            stage = 0,
+            recovery_count = recovery_count + 1,
+            result_json = null,
+            error_code = null,
+            error_message = null,
+            start_time = null,
+            finish_time = null
+        WHERE status = 1
+          AND recovery_count < #{maxRecoveryCount}
+        """)
+    int recoverInterruptedTasks(
+            @Param("maxRecoveryCount") int maxRecoveryCount
+    );
+
+    /**
+     * 标记达到恢复次数上限的任务为失败
+     * @param maxRecoveryCount 恢复次数上限
+     * @param errorCode 错误码
+     * @param errorMessage 错误信息
+     * @return 受影响行数
+     */
+    @Update("""
+        UPDATE analysis_task
+        SET status = 3,
+            finish_time = NOW(),
+            error_code = #{errorCode},
+            error_message = #{errorMessage}
+        WHERE status = 1
+          AND recovery_count >= #{maxRecoveryCount}
+        """)
+    int failInterruptedTasks(
+            @Param("maxRecoveryCount") int maxRecoveryCount,
+            @Param("errorCode") int errorCode,
+            @Param("errorMessage") String errorMessage
+    );
+
 }

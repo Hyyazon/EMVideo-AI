@@ -123,7 +123,9 @@ public enum ErrorCode {
 
     TASK_RETRY_LIMIT_EXCEEDED(7004, "任务重试次数超出限制", HttpStatus.CONFLICT),
 
-    ACTIVE_TASK_EXISTS(7005, "存在未完成的任务", HttpStatus.CONFLICT);
+    ACTIVE_TASK_EXISTS(7005, "存在未完成的任务", HttpStatus.CONFLICT),
+
+    TASK_INTERRUPTED(7006, "任务异常中断，已达到自动恢复次数上限", HttpStatus.CONFLICT);
 
 
     private final int code;

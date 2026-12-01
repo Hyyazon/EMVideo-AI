@@ -79,6 +79,7 @@ public class AnalysisTaskServiceImpl implements AnalysisTaskService {
         analysisTask.setStatus(AnalysisTaskStatus.QUEUED.getCode());
         analysisTask.setStage(AnalysisTaskStage.PENDING.getCode());
         analysisTask.setRetryCount(0);
+        analysisTask.setRecoveryCount(0);
         analysisTask.setExecutionVersion(0);
         analysisTask.setAsrModel(properties.getAsrModel());
         analysisTask.setLlmModel(properties.getLlmModel());
