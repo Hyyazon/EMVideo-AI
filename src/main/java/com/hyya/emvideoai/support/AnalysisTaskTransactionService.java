@@ -18,10 +18,6 @@ public class AnalysisTaskTransactionService {
     @Transactional(rollbackFor = Exception.class)
     public AnalysisTask claimAndLoad(Long taskId) {
 
-        log.info("抢占阶段事务状态：{}",
-                TransactionSynchronizationManager
-                        .isActualTransactionActive());
-
         // 1：执行条件抢占
         int affectedRows = analysisTaskMapper.claimTask(taskId);
 

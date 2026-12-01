@@ -125,7 +125,9 @@ public enum ErrorCode {
 
     ACTIVE_TASK_EXISTS(7005, "存在未完成的任务", HttpStatus.CONFLICT),
 
-    TASK_INTERRUPTED(7006, "任务异常中断，已达到自动恢复次数上限", HttpStatus.CONFLICT);
+    TASK_INTERRUPTED(7006, "任务异常中断，已达到自动恢复次数上限", HttpStatus.CONFLICT),
+
+    TASK_EXECUTION_TIMEOUT(7007, "任务执行超时", HttpStatus.CONFLICT);
 
 
     private final int code;

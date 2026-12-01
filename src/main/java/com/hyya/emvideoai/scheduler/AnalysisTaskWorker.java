@@ -15,6 +15,7 @@ import com.hyya.emvideoai.mapper.MediaMapper;
 import com.hyya.emvideoai.service.ASRService;
 import com.hyya.emvideoai.service.LLMService;
 import com.hyya.emvideoai.service.MediaProcessingService;
+import com.hyya.emvideoai.support.AnalysisTaskExecutionRegistry;
 import com.hyya.emvideoai.support.AnalysisTaskTransactionService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -44,30 +45,49 @@ public class AnalysisTaskWorker {
 
     private final AnalysisTaskTransactionService analysisTaskTransactionService;
 
+    private final AnalysisTaskExecutionRegistry executionRegistry;
+
     /**
      * 执行分析任务
      * @param taskId 任务ID
      */
-
     public void executeTask(Long taskId) {
 
-        // 1. 校验任务ID
+        // 校验任务ID
         if(taskId == null || taskId <= 0){
             log.warn("任务ID为空或无效，taskId={}", taskId);
             return;
         }
 
-        // 2. 抢占任务并读取任务信息
-        AnalysisTask task;
+        // 注册本地执行记录
+        if (!executionRegistry.register(taskId)) {
+            log.debug("任务已在本地执行，taskId={}", taskId);
+            return;
+        }
 
         try {
-            log.info("抢占阶段事务状态：{}",
-                    TransactionSynchronizationManager
-                            .isActualTransactionActive());
+
+            // 抢占任务并读取任务信息
+            doExecuteTask(taskId);
+
+        } finally {
+            executionRegistry.unregister(taskId);
+        }
+
+    }
+
+    private void doExecuteTask(Long taskId) {
+
+        AnalysisTask task;
+        try {
+
             task = analysisTaskTransactionService.claimAndLoad(taskId);
-        } catch (TaskExecutionLostException e) {
+
+        } catch (Exception  e) {
+
             log.warn("任务抢占阶段发生异常，taskId={}", taskId);
             return;
+
         }
 
         if (task == null) {
@@ -124,7 +144,6 @@ public class AnalysisTaskWorker {
             log.error("系统异常，taskId={}", taskId, e);
             // 保存通用错误码和原因，标记 FAILED
             safeMarkFailed(taskId, executionVersion, ErrorCode.INTERNAL_SERVER_ERROR);
-
 
         }
 

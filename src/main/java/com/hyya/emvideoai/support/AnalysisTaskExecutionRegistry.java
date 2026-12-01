@@ -5,6 +5,10 @@ import org.springframework.stereotype.Component;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
+/**
+ * 分析任务执行注册表，判断 Worker 是否还在执行
+ */
+
 @Component
 public class AnalysisTaskExecutionRegistry {
 

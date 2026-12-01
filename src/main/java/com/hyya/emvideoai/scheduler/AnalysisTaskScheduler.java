@@ -19,6 +19,7 @@ import java.util.List;
 @Component
 public class AnalysisTaskScheduler {
 
+    public static final int SCHEDULER_INTERVAL = 1000;
     private final AnalysisTaskMapper analysisTaskMapper;
 
     private final ThreadPoolTaskExecutor analysisExecutor;
@@ -34,6 +35,7 @@ public class AnalysisTaskScheduler {
             AnalysisTaskWorker analysisTaskWorker, AnalysisSchedulerState schedulerState) {
 
         this.analysisTaskMapper = analysisTaskMapper;
+
         this.analysisExecutor = analysisExecutor;
         this.analysisTaskWorker = analysisTaskWorker;
         this.schedulerState = schedulerState;
@@ -41,7 +43,7 @@ public class AnalysisTaskScheduler {
 
     // fixedDelay: 上一次调度结束后，等待1秒再开始下一次调度。这里表示每秒调度一次
     // fixedRate: 每x秒调度一次，无论上一次调度是否完成
-    @Scheduled(fixedDelay = 10000)
+    @Scheduled(fixedDelay = SCHEDULER_INTERVAL)
     public void dispatchTasks() {
 
         if (!schedulerState.isReady()) {

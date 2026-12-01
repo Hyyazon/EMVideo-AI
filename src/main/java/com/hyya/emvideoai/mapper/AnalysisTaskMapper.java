@@ -7,6 +7,9 @@ import org.apache.ibatis.annotations.Param;
 import org.apache.ibatis.annotations.Select;
 import org.apache.ibatis.annotations.Update;
 
+import java.time.LocalDateTime;
+import java.util.List;
+
 
 @Mapper
 public interface AnalysisTaskMapper extends BaseMapper<AnalysisTask> {
@@ -216,6 +219,89 @@ public interface AnalysisTaskMapper extends BaseMapper<AnalysisTask> {
           AND recovery_count >= #{maxRecoveryCount}
         """)
     int failInterruptedTasks(
+            @Param("maxRecoveryCount") int maxRecoveryCount,
+            @Param("errorCode") int errorCode,
+            @Param("errorMessage") String errorMessage
+    );
+
+
+    /**
+     * 查询超时任务
+     * @param deadline 截止时间
+     * @return 任务列表
+     */
+    @Select("""
+        SELECT id,
+               execution_version,
+               recovery_count,
+               start_time
+        FROM analysis_task
+        WHERE status = 1
+          AND start_time <= #{deadline}
+        ORDER BY start_time , id
+        LIMIT 100
+        """)
+    List<AnalysisTask> selectTimeoutTasks(
+            @Param("deadline") LocalDateTime deadline
+    );
+
+    /**
+     * 恢复超时任务
+     * @param taskId 任务ID
+     * @param executionVersion 执行版本
+     * @param deadline 截止时间
+     * @param maxRecoveryCount 恢复次数上限
+     * @return 受影响行数
+     */
+    @Update("""
+        UPDATE analysis_task
+        SET status = 0,
+            stage = 0,
+            recovery_count = recovery_count + 1,
+            result_json = null,
+            error_code = null,
+            error_message = null,
+            start_time = null,
+            finish_time = null
+        WHERE id = #{taskId}
+          AND status = 1
+          AND start_time <= #{deadline}
+          AND recovery_count < #{maxRecoveryCount}
+          AND execution_version = #{executionVersion}
+        """)
+    int recoverTimeoutTask(
+            @Param("taskId") Long taskId,
+            @Param("executionVersion") Integer executionVersion,
+            @Param("deadline") LocalDateTime deadline,
+            @Param("maxRecoveryCount") int maxRecoveryCount
+    );
+
+    /**
+     * 标记超时任务为失败
+     * @param taskId 任务ID
+     * @param executionVersion 执行版本
+     * @param deadline 截止时间
+     * @param maxRecoveryCount 恢复次数上限
+     * @param errorCode 错误码
+     * @param errorMessage 错误信息
+     * @return 受影响行数
+     */
+    @Update("""
+        UPDATE analysis_task
+        SET status = 3,
+            finish_time = NOW(),
+            error_code = #{errorCode},
+            error_message = #{errorMessage}
+        WHERE id = #{taskId}
+          AND status = 1
+          AND start_time <= #{deadline}
+          AND recovery_count >= #{maxRecoveryCount}
+          AND execution_version = #{executionVersion}
+        """)
+    int failTimeoutTask(
+            @Param("taskId") Long taskId,
+            @Param("executionVersion") Integer executionVersion,
+            @Param("deadline") LocalDateTime deadline,
             @Param("maxRecoveryCount") int maxRecoveryCount,
             @Param("errorCode") int errorCode,
             @Param("errorMessage") String errorMessage
