@@ -15,9 +15,11 @@ import com.hyya.emvideoai.mapper.MediaMapper;
 import com.hyya.emvideoai.service.ASRService;
 import com.hyya.emvideoai.service.LLMService;
 import com.hyya.emvideoai.service.MediaProcessingService;
+import com.hyya.emvideoai.support.AnalysisTaskTransactionService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import java.io.IOException;
 import java.nio.file.Files;
@@ -40,6 +42,8 @@ public class AnalysisTaskWorker {
 
     private final ObjectMapper objectMapper;
 
+    private final AnalysisTaskTransactionService analysisTaskTransactionService;
+
     /**
      * 执行分析任务
      * @param taskId 任务ID
@@ -53,30 +57,21 @@ public class AnalysisTaskWorker {
             return;
         }
 
+        // 2. 抢占任务并读取任务信息
         AnalysisTask task;
 
-        // 2. 抢占任务并读取任务信息
         try {
-
-            int affectedRows = analysisTaskMapper.claimTask(taskId);
-
-            if (affectedRows == 0) {
-                log.debug("未获得任务执行资格，taskId={}", taskId);
-                return;
-            }
-
-            task = analysisTaskMapper.selectById(taskId);
-
-            if (task == null) {
-                log.error("抢占后未查询到任务，taskId={}", taskId);
-                return;
-            }
-
-        } catch (Exception e) {
-
-            log.error("任务抢占或读取异常，taskId={}", taskId, e);
+            log.info("抢占阶段事务状态：{}",
+                    TransactionSynchronizationManager
+                            .isActualTransactionActive());
+            task = analysisTaskTransactionService.claimAndLoad(taskId);
+        } catch (TaskExecutionLostException e) {
+            log.warn("任务抢占阶段发生异常，taskId={}", taskId);
             return;
+        }
 
+        if (task == null) {
+            return;
         }
 
         // 3. 记录本轮执行版本

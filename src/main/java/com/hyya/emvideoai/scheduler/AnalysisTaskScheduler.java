@@ -37,7 +37,7 @@ public class AnalysisTaskScheduler {
 
     // fixedDelay: 上一次调度结束后，等待1秒再开始下一次调度。这里表示每秒调度一次
     // fixedRate: 每x秒调度一次，无论上一次调度是否完成
-    @Scheduled(fixedDelay = 10000)
+//    @Scheduled(fixedDelay = 1000)
     public void dispatchTasks() {
 
         log.info("开始调度任务");
