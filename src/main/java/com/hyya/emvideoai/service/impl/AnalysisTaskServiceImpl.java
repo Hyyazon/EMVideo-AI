@@ -33,7 +33,7 @@ public class AnalysisTaskServiceImpl implements AnalysisTaskService {
 
     private final SiliconFlowProperties properties;
 
-    private final int maxRetryCount = 2;
+    private final static int maxRetryCount = 2;
 
     /**
      * 提交任务
@@ -107,8 +107,7 @@ public class AnalysisTaskServiceImpl implements AnalysisTaskService {
 
         // 1. 校验任务ID
         if (taskId == null || taskId <= 0) {
-            throw new BusinessException(
-                    ErrorCode.INVALID_REQUEST);
+            throw new BusinessException(ErrorCode.INVALID_REQUEST);
         }
 
         // 2. 获取当前用户
@@ -122,8 +121,7 @@ public class AnalysisTaskServiceImpl implements AnalysisTaskService {
         );
 
         if (analysisTask == null) {
-            throw new BusinessException(
-                    ErrorCode.RESOURCE_NOT_FOUND);
+            throw new BusinessException(ErrorCode.RESOURCE_NOT_FOUND);
         }
 
         Long mediaId = analysisTask.getMediaId();
@@ -132,9 +130,7 @@ public class AnalysisTaskServiceImpl implements AnalysisTaskService {
         if (!Objects.equals(
                 analysisTask.getStatus(),
                 AnalysisTaskStatus.FAILED.getCode())) {
-
-            throw new BusinessException(
-                    ErrorCode.TASK_NOT_RETRYABLE);
+            throw new BusinessException(ErrorCode.TASK_NOT_RETRYABLE);
         }
 
         // 4. 获取媒体行锁
@@ -143,16 +139,14 @@ public class AnalysisTaskServiceImpl implements AnalysisTaskService {
 
         // 5. 校验媒体资源
         if (media == null) {
-            throw new BusinessException(
-                    ErrorCode.RESOURCE_NOT_FOUND);
+            throw new BusinessException(ErrorCode.RESOURCE_NOT_FOUND);
         }
 
         if (!Objects.equals(
                 media.getStatus(),
                 MediaStatus.AVAILABLE.getCode())) {
 
-            throw new BusinessException(
-                    ErrorCode.MEDIA_NOT_AVAILABLE);
+            throw new BusinessException(ErrorCode.MEDIA_NOT_AVAILABLE);
         }
 
         // 6. 获取锁后重新查询任务
@@ -163,8 +157,7 @@ public class AnalysisTaskServiceImpl implements AnalysisTaskService {
         );
 
         if (latestTask == null) {
-            throw new BusinessException(
-                    ErrorCode.RESOURCE_NOT_FOUND);
+            throw new BusinessException(ErrorCode.RESOURCE_NOT_FOUND);
         }
 
         // 7. 校验执行版本
@@ -172,8 +165,7 @@ public class AnalysisTaskServiceImpl implements AnalysisTaskService {
                 latestTask.getExecutionVersion(),
                 executionVersion)) {
 
-            throw new BusinessException(
-                    ErrorCode.TASK_STATE_CONFLICT);
+            throw new BusinessException(ErrorCode.TASK_STATE_CONFLICT);
         }
 
         // 8. 校验任务状态
@@ -181,14 +173,12 @@ public class AnalysisTaskServiceImpl implements AnalysisTaskService {
                 latestTask.getStatus(),
                 AnalysisTaskStatus.FAILED.getCode())) {
 
-            throw new BusinessException(
-                    ErrorCode.TASK_NOT_RETRYABLE);
+            throw new BusinessException(ErrorCode.TASK_NOT_RETRYABLE);
         }
 
         // 9. 校验重试次数
         if (latestTask.getRetryCount() >= maxRetryCount) {
-            throw new BusinessException(
-                    ErrorCode.TASK_RETRY_LIMIT_EXCEEDED);
+            throw new BusinessException(ErrorCode.TASK_RETRY_LIMIT_EXCEEDED);
         }
 
         // 10. 校验活动任务冲突
@@ -196,8 +186,7 @@ public class AnalysisTaskServiceImpl implements AnalysisTaskService {
                 analysisTaskMapper.selectActiveTask(mediaId);
 
         if (activeTask != null) {
-            throw new BusinessException(
-                    ErrorCode.ACTIVE_TASK_EXISTS);
+            throw new BusinessException(ErrorCode.ACTIVE_TASK_EXISTS);
         }
 
         // 11. 执行条件更新
@@ -209,8 +198,7 @@ public class AnalysisTaskServiceImpl implements AnalysisTaskService {
         );
 
         if (affectedRows != 1) {
-            throw new BusinessException(
-                    ErrorCode.TASK_STATE_CONFLICT);
+            throw new BusinessException(ErrorCode.TASK_STATE_CONFLICT);
         }
 
         log.info(
