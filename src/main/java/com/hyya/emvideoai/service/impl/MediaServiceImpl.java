@@ -15,6 +15,7 @@ import com.hyya.emvideoai.infrastructure.media.MediaMetadata;
 import com.hyya.emvideoai.mapper.MediaMapper;
 import com.hyya.emvideoai.service.MediaService;
 import com.hyya.emvideoai.service.ObjectStorageService;
+import com.hyya.emvideoai.support.MediaDeletionTransactionService;
 import com.hyya.emvideoai.utils.FileHashUtils;
 import com.hyya.emvideoai.utils.SecurityUtils;
 import lombok.RequiredArgsConstructor;
@@ -36,19 +37,25 @@ import java.util.*;
 @RequiredArgsConstructor
 public class MediaServiceImpl implements MediaService {
 
-    public static final int MAX_DURATION_MS = 1000 * 60 * 5;
     private final MediaMapper mediaMapper;
 
     private final ObjectStorageService objectStorageService;
 
-    private static final long MAX_FILE_SIZE =
-            100L * 1024 * 1024;
+    private final FFprobeService fFprobeService;
+
+    private final MediaDeletionTransactionService mediaDeletionTransactionService;
+
+    private static final long MAX_FILE_SIZE = 100L * 1024 * 1024;
 
     private static final int PLAY_URL_EXPIRY_SECONDS = 300;
 
-    private final FFprobeService fFprobeService;
+    public static final int MAX_DURATION_MS = 1000 * 60 * 5;
 
-    // 上传视频
+    /**
+     * 上传媒体文件
+     * @param file 媒体文件
+     * @return 媒体文件信息
+     */
     @Override
     public MediaVO upload(MultipartFile file) {
 
@@ -129,8 +136,13 @@ public class MediaServiceImpl implements MediaService {
     }
 
 
+    /**
+     * 根据用户id和文件哈希值查询是否有重复文件
+     * @param userId 用户id
+     * @param fileHash 文件哈希值
+     * @return 媒体文件信息
+     */
 
-    // 根据用户id和文件哈希值查询是否有重复文件
     private Media findByFileHash(Long userId, String fileHash){
         LambdaQueryWrapper<Media> queryWrapper = new LambdaQueryWrapper<Media>()
                 .eq(Media::getUserId, userId)
@@ -139,7 +151,12 @@ public class MediaServiceImpl implements MediaService {
         return mediaMapper.selectOne(queryWrapper);
     }
 
-    // 处理已经存在的媒体
+    /**
+     * 处理已经存在的媒体
+     * @param media 媒体文件信息
+     * @param tempFile 临时文件
+     * @return 媒体文件信息
+     */
     private MediaVO handleExistingMedia(
             Media media, Path tempFile) {
 
@@ -184,6 +201,12 @@ public class MediaServiceImpl implements MediaService {
                 ErrorCode.INTERNAL_SERVER_ERROR);
     }
 
+    /**
+     * 重试上传
+     * @param media 媒体文件信息
+     * @param tempFile 临时文件
+     * @return 媒体文件信息
+     */
     private MediaVO retryUpload(
             Media media, Path tempFile) {
         // 保存旧objectKey并生成新的objectKey
@@ -228,7 +251,11 @@ public class MediaServiceImpl implements MediaService {
         return convertToVO(savedMedia);
     }
 
-    // 插入媒体记录到数据库
+    /**
+     * 插入媒体记录到数据库
+     * @param media 媒体文件信息
+     * @return 媒体文件信息
+     */
     private Media insertMedia(Media media) {
         try {
 
@@ -261,7 +288,12 @@ public class MediaServiceImpl implements MediaService {
         }
     }
 
-    // 上传视频到存储服务
+
+    /**
+     * 上传媒体文件到存储服务
+     * @param media 媒体文件信息
+     * @param tempFile 临时文件
+     */
     private void uploadToStorage(Media media, Path tempFile) {
 
         try (InputStream inputStream =
@@ -287,7 +319,10 @@ public class MediaServiceImpl implements MediaService {
         }
     }
 
-    // 标记媒体为可用状态
+    /**
+     * 标记媒体为可用状态
+     * @param media 媒体文件信息
+     */
     private void markMediaAvailable(Media media) {
 
         try {
@@ -321,7 +356,10 @@ public class MediaServiceImpl implements MediaService {
         }
     }
 
-    // 删除临时文件
+    /**
+     * 删除临时文件
+     * @param tempFile 临时文件
+     */
     private void deleteTempFile(Path tempFile) {
 
         if (tempFile == null) {
@@ -336,7 +374,10 @@ public class MediaServiceImpl implements MediaService {
     }
 
 
-    // 校验视频信息
+    /**
+     * 校验视频信息
+     * @param mediaMetadata 视频信息
+     */
     private void validateMediaMetadata(MediaMetadata mediaMetadata) {
         // 校验媒体格式
         boolean supportedFormat = Arrays.asList(
@@ -356,7 +397,12 @@ public class MediaServiceImpl implements MediaService {
         }
     }
 
-    // 视频分页查询
+    /**
+     * 视频分页查询
+     * @param pageNum 页码
+     * @param pageSize 页大小
+     * @return 分页结果
+     */
     @Override
     public PageResult<MediaVO> pageQuery(Integer pageNum, Integer pageSize) {
         // 获取当前登录用户id
@@ -391,7 +437,11 @@ public class MediaServiceImpl implements MediaService {
         );
     }
 
-    // 根据 id 获取视频
+    /**
+     * 根据 id 获取视频
+     * @param mediaId 视频id
+     * @return 视频信息
+     */
     @Override
     public MediaVO getById(Long mediaId) {
         // 1. 调用 getOwnedMedia()
@@ -408,7 +458,11 @@ public class MediaServiceImpl implements MediaService {
         return convertToVO(media);
     }
 
-    // 获取视频播放地址
+    /**
+     * 获取视频播放地址
+     * @param mediaId 视频id
+     * @return 播放地址
+     */
     @Override
     public MediaPlayVO getPlayUrl(Long mediaId) {
         // 1. 调用 getOwnedMedia()
@@ -429,94 +483,82 @@ public class MediaServiceImpl implements MediaService {
         return new MediaPlayVO(presignedUrl, expireSecondTime);
     }
 
-    // 主动删除视频
+    /**
+     * 主动删除视频
+     * @param mediaId 视频id
+     */
     @Override
     public void deleteById(Long mediaId) {
-        // 1. 校验资源归属
-        Media media = getOwnedMedia(mediaId);
-        // 2. 校验资源状态
-        if(Objects.equals(
-                media.getStatus(),
-                MediaStatus.UPLOADING.getCode())){
-            throw new BusinessException(
-                    ErrorCode.MEDIA_NOT_AVAILABLE);
-        }
-        // 3. 如果不是 DELETING，条件更新为 DELETING
-        if (!Objects.equals(
-                media.getStatus(),
-                MediaStatus.DELETING.getCode())) {
 
-            LambdaUpdateWrapper<Media> wrapper =
-                    new LambdaUpdateWrapper<Media>()
-                            .eq(Media::getId, mediaId)
-                            .eq(Media::getUserId, media.getUserId())
-                            .in(Media::getStatus,
-                                    MediaStatus.AVAILABLE.getCode(),
-                                    MediaStatus.FAILED.getCode())
-                            .set(Media::getStatus,
-                                    MediaStatus.DELETING.getCode());
-
-            if (mediaMapper.update(null, wrapper) != 1) {
-                throw new BusinessException(
-                        ErrorCode.MEDIA_NOT_AVAILABLE);
-            }
+        if (mediaId == null || mediaId <= 0) {
+            throw new BusinessException(ErrorCode.INVALID_REQUEST);
         }
+
+        Long userId = SecurityUtils.getCurrentUserId();
+
+        // 申请删除资格
+        Media media = mediaDeletionTransactionService.prepareDeletion(mediaId, userId);
+
+        // 执行实际删除
         executeDeletion(media);
     }
 
-    // 定时删除视频
+    /**
+     * 定时删除视频
+     */
     @Override
     public void recoverDeletingMedia() {
+
         // 查询状态为deleting，且十分钟还没删除的视频记录，每次最多100条
-        LocalDateTime cutoffTime =
-                LocalDateTime.now().minusMinutes(10);
-//                LocalDateTime.now().minusMinutes(1); // 测试，1分钟
+        LocalDateTime cutoffTime = LocalDateTime.now().minusMinutes(10);
+
         LambdaQueryWrapper<Media> wrapper = new LambdaQueryWrapper<Media>()
                 .eq(Media::getStatus, MediaStatus.DELETING.getCode())
                 .lt(Media::getUpdateTime, cutoffTime)
                 .orderByAsc(Media::getUpdateTime, Media::getId)
                 .last("LIMIT 100");
+
         List<Media> deletingMediaList = mediaMapper.selectList(wrapper);
+
         // 删除视频
         for (Media media : deletingMediaList) {
             try {
                 executeDeletion(media);
             } catch (Exception e) {
-                log.error("异常媒体恢复失败，mediaId={}",
-                        media.getId(), e);
+                log.error("异常媒体恢复失败，mediaId={}", media.getId(), e);
             }
         }
+
     }
 
-    // 删除视频逻辑
+    /**
+     * 删除视频逻辑
+     * @param media 媒体文件信息
+     */
     private void executeDeletion(Media media) {
+
         Long mediaId = media.getId();
-        // 1. 删除 MinIO 中的视频文件
+        String objectKey = media.getObjectKey();
+
+        // 1. 删除 MinIO 对象
         try {
-            objectStorageService.delete(media.getObjectKey());
+            objectStorageService.delete(objectKey);
         } catch (Exception e) {
-            log.error(
-                    "视频文件删除失败，mediaId={}, objectKey={}",
-                    mediaId, media.getObjectKey(), e);
-            throw new BusinessException(
-                    ErrorCode.STORAGE_ERROR);
+            log.error("视频文件删除失败，mediaId={}", mediaId, e);
+            throw new BusinessException(ErrorCode.STORAGE_ERROR);
         }
-        // 2. 删除数据库中的媒体记录
-        int rows = mediaMapper.deleteById(mediaId);
-        if (rows == 0) {
-            // 可能已经被其他线程删除
-            Media existing = mediaMapper.selectById(mediaId);
-            if (existing == null) {
-                // 资源已经不存在，视为删除成功
-                return;
-            }
-            throw new BusinessException(
-                    ErrorCode.INTERNAL_SERVER_ERROR);
-        }
-        // 处理异常及幂等性
+
+        // 2. 清理数据库记录
+        mediaDeletionTransactionService.finalizeDeletion(mediaId, objectKey);
+
+        // 此时数据库事务已经成功提交
+        log.info("媒体及分析记录删除完成，mediaId={}", mediaId);
     }
 
-    // 文件校验
+    /**
+     * 文件校验
+     * @param file 文件
+     */
     private void validateFile(MultipartFile file){
         // 判断文件是否为空
         if (file == null || file.isEmpty()) {
@@ -542,7 +584,13 @@ public class MediaServiceImpl implements MediaService {
         }
     }
 
-    // 构建媒体记录
+    /**
+     * 构建媒体记录
+     * @param file 文件
+     * @param userId 用户id
+     * @param objectKey 对象存储的key
+     * @return 媒体记录
+     */
     private Media buildMedia(
             MultipartFile file, Long userId, String objectKey){
         Media media = new Media();
@@ -555,7 +603,10 @@ public class MediaServiceImpl implements MediaService {
         return media;
     }
 
-    // 上传失败后的处理
+    /**
+     * 上传失败后的处理
+     * @param media 媒体文件信息
+     */
     private void handleUploadFailure(Media media) {
 
         // 清理本次上传可能残留的对象
@@ -590,7 +641,11 @@ public class MediaServiceImpl implements MediaService {
         }
     }
 
-    // 实体转换
+    /**
+     * 实体转换
+     * @param media 媒体文件信息
+     * @return 媒体文件信息
+     */
     private MediaVO convertToVO(Media media){
         MediaVO vo = new MediaVO();
 
@@ -599,6 +654,11 @@ public class MediaServiceImpl implements MediaService {
         return vo;
     }
 
+    /**
+     * 校验媒体文件归属
+     * @param mediaId 媒体文件ID
+     * @return 媒体文件信息
+     */
     private Media getOwnedMedia(Long mediaId) {
         // 1. 校验 mediaId 是否合法
         if (mediaId == null || mediaId < 1) {
@@ -622,5 +682,6 @@ public class MediaServiceImpl implements MediaService {
         // 5. 返回 Media
         return media;
     }
+
 
 }

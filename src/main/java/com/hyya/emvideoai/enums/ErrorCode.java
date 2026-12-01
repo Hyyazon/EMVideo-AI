@@ -67,6 +67,8 @@ public enum ErrorCode {
     AUDIO_EXTRACT_FAILED(
             2203, "音频提取失败", HttpStatus.INTERNAL_SERVER_ERROR),
 
+    MEDIA_HAS_ACTIVE_TASK(2204, "媒体存在正在等待或执行的分析任务，暂时无法删除", HttpStatus.CONFLICT),
+
 
     // ==================== ASR 语音识别 3xxx ====================
 

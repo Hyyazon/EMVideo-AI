@@ -2,10 +2,7 @@ package com.hyya.emvideoai.mapper;
 
 import com.baomidou.mybatisplus.core.mapper.BaseMapper;
 import com.hyya.emvideoai.domain.pojo.AnalysisTask;
-import org.apache.ibatis.annotations.Mapper;
-import org.apache.ibatis.annotations.Param;
-import org.apache.ibatis.annotations.Select;
-import org.apache.ibatis.annotations.Update;
+import org.apache.ibatis.annotations.*;
 
 import java.time.LocalDateTime;
 import java.util.List;
@@ -23,6 +20,7 @@ public interface AnalysisTaskMapper extends BaseMapper<AnalysisTask> {
         SELECT *
         FROM analysis_task
         WHERE active_media_id = #{mediaId}
+        FOR UPDATE
         """)
     AnalysisTask selectActiveTaskForUpdate(
             @Param("mediaId") Long mediaId
@@ -148,7 +146,7 @@ public interface AnalysisTaskMapper extends BaseMapper<AnalysisTask> {
         SET status = 0,
             stage = 0,
             retry_count = retry_count + 1,
-            execution_version = execution_version + 1,
+            execution_version = execution_version,
             result_json = null,
             error_code = null,
             error_message = null,
@@ -305,6 +303,19 @@ public interface AnalysisTaskMapper extends BaseMapper<AnalysisTask> {
             @Param("maxRecoveryCount") int maxRecoveryCount,
             @Param("errorCode") int errorCode,
             @Param("errorMessage") String errorMessage
+    );
+
+    /**
+     * 根据媒体ID删除分析任务
+     * @param mediaId 媒体ID
+     * @return 受影响行数
+     */
+    @Delete("""
+        DELETE FROM analysis_task
+        WHERE media_id = #{mediaId}
+        """)
+    int deleteByMediaId(
+            @Param("mediaId") Long mediaId
     );
 
 }
