@@ -5,21 +5,46 @@ import io.jsonwebtoken.Claims;
 import io.jsonwebtoken.Jwts;
 import io.jsonwebtoken.io.Decoders;
 import io.jsonwebtoken.security.Keys;
-import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Component;
 
 import javax.crypto.SecretKey;
 import java.util.Date;
+import java.util.regex.Pattern;
 
 @Component
-@RequiredArgsConstructor
 public class JwtTokenService {
 
-    private final JwtProperties jwtProperties;
+    private static final int MIN_HS256_KEY_BYTES = 32;
+    private static final Pattern STANDARD_BASE64 = Pattern.compile("[A-Za-z0-9+/]+={0,2}");
 
-    private SecretKey getSigningKey() {
-        byte[] keyBytes =
-                Decoders.BASE64.decode(jwtProperties.getSecret());
+    private final JwtProperties jwtProperties;
+    private final SecretKey signingKey;
+
+    public JwtTokenService(JwtProperties jwtProperties) {
+        this.jwtProperties = jwtProperties;
+        this.signingKey = buildSigningKey(jwtProperties.getSecret());
+    }
+
+    private static SecretKey buildSigningKey(String secret) {
+        if (secret == null || secret.isBlank()) {
+            throw new IllegalStateException("JWT_SECRET 未配置或为空");
+        }
+        if (secret.contains("${")) {
+            throw new IllegalStateException("JWT_SECRET 存在未解析的占位符");
+        }
+
+        // 支持省略末尾填充的标准 Base64，有填充时长度必须是 4 的倍数。
+        int remainder = secret.length() % 4;
+        if (!STANDARD_BASE64.matcher(secret).matches()
+                || remainder == 1
+                || (secret.endsWith("=") && remainder != 0)) {
+            throw new IllegalStateException("JWT_SECRET 必须使用标准 Base64 编码");
+        }
+
+        byte[] keyBytes = Decoders.BASE64.decode(secret);
+        if (keyBytes.length < MIN_HS256_KEY_BYTES) {
+            throw new IllegalStateException("JWT_SECRET 解码后至少需要 32 字节");
+        }
 
         return Keys.hmacShaKeyFor(keyBytes);
     }
@@ -37,7 +62,7 @@ public class JwtTokenService {
                 .issuedAt(new Date(now))
                 .expiration(new Date(
                         now + jwtProperties.getExpiration()))
-                .signWith(getSigningKey(), Jwts.SIG.HS256)
+                .signWith(signingKey, Jwts.SIG.HS256)
                 .compact();
     }
 
@@ -47,7 +72,7 @@ public class JwtTokenService {
     public Long parseUserId(String token) {
 
         Claims claims = Jwts.parser()
-                .verifyWith(getSigningKey())
+                .verifyWith(signingKey)
                 .requireIssuer(jwtProperties.getIssuer())
                 .build()
                 .parseSignedClaims(token)
