@@ -1,7 +1,6 @@
 package com.hyya.emvideoai;
 
 
-import com.hyya.emvideoai.config.SiliconFlowProperties;
 import com.hyya.emvideoai.domain.pojo.AnalysisTask;
 import com.hyya.emvideoai.enums.AnalysisTaskStage;
 import com.hyya.emvideoai.enums.AnalysisTaskStatus;
@@ -11,27 +10,58 @@ import lombok.extern.slf4j.Slf4j;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mybatis.spring.annotation.MapperScan;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.autoconfigure.EnableAutoConfiguration;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.context.TestComponent;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.context.annotation.Import;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.test.context.ActiveProfiles;
+import org.springframework.test.context.DynamicPropertyRegistry;
+import org.springframework.test.context.DynamicPropertySource;
+import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
+import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.*;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.Mockito.doAnswer;
 
-@SpringBootTest
+@SpringBootTest(
+        classes = AnalysisTaskClaimTest.ClaimTestConfiguration.class,
+        webEnvironment = SpringBootTest.WebEnvironment.NONE,
+        properties = "app.scheduling.enabled=false"
+)
+@ActiveProfiles("test")
 @Slf4j
 class AnalysisTaskClaimTest {
+
+    @TestComponent
+    @Configuration(proxyBeanMethods = false)
+    @EnableAutoConfiguration
+    @MapperScan(basePackageClasses = AnalysisTaskMapper.class)
+    @Import(AnalysisTaskTransactionService.class)
+    static class ClaimTestConfiguration {
+    }
+
+    @DynamicPropertySource
+    static void configureIsolatedDatabase(DynamicPropertyRegistry registry) {
+        AnalysisTaskTestDatabase.configure(registry);
+    }
 
     @Autowired
     private AnalysisTaskTransactionService transactionService;
 
-    @Autowired
+    @MockitoSpyBean
     private AnalysisTaskMapper analysisTaskMapper;
 
     @Autowired
-    private SiliconFlowProperties properties;
+    private JdbcTemplate jdbcTemplate;
 
     private Long taskId;
 
@@ -41,7 +71,7 @@ class AnalysisTaskClaimTest {
         // 构造一条独立的测试任务
         AnalysisTask task = new AnalysisTask();
 
-        task.setMediaId(900000000000L);
+        task.setMediaId(ThreadLocalRandom.current().nextLong(900_000_000_000L, 1_000_000_000_000L));
         task.setUserId(900000000000L);
 
         task.setStatus(AnalysisTaskStatus.QUEUED.getCode());
@@ -50,8 +80,8 @@ class AnalysisTaskClaimTest {
         task.setRetryCount(0);
         task.setExecutionVersion(0);
 
-        task.setAsrModel(properties.getAsrModel());
-        task.setLlmModel(properties.getLlmModel());
+        task.setAsrModel("test-asr");
+        task.setLlmModel("test-llm");
 
         analysisTaskMapper.insert(task);
 
@@ -197,22 +227,41 @@ class AnalysisTaskClaimTest {
 
     @Test
     void shouldRollbackClaimWhenExceptionOccurs() {
+        // 先读取事务内已经更新的数据，再模拟抢占后的任务读取缺失。
+        doAnswer(invocation -> {
+            assertTrue(TransactionSynchronizationManager.isActualTransactionActive());
+            ClaimState claimedTask = readClaimState(taskId);
+            assertNotNull(claimedTask);
+            assertEquals(AnalysisTaskStatus.RUNNING.getCode(), claimedTask.status());
+            assertEquals(1, claimedTask.executionVersion());
+            assertNotNull(claimedTask.startTime());
+            return null;
+        }).when(analysisTaskMapper).selectById(taskId);
 
-        assertThrows(
+        IllegalStateException exception = assertThrows(
                 IllegalStateException.class,
                 () -> transactionService.claimAndLoad(taskId)
         );
+        assertEquals("抢占成功后未查询到任务，taskId=" + taskId, exception.getMessage());
 
-        AnalysisTask latest =
-                analysisTaskMapper.selectById(taskId);
+        ClaimState latest = readClaimState(taskId);
+        assertNotNull(latest);
 
-        assertEquals(
-                AnalysisTaskStatus.QUEUED.getCode(),
-                latest.getStatus()
-        );
+        assertEquals(AnalysisTaskStatus.QUEUED.getCode(), latest.status());
+        assertEquals(0, latest.executionVersion());
+        assertNull(latest.startTime());
+    }
 
-        assertEquals(0, latest.getExecutionVersion());
+    private ClaimState readClaimState(Long id) {
+        return jdbcTemplate.queryForObject("""
+                SELECT status, execution_version, start_time
+                FROM analysis_task WHERE id = ?
+                """, (row, rowIndex) -> new ClaimState(
+                row.getInt("status"),
+                row.getInt("execution_version"),
+                row.getObject("start_time", LocalDateTime.class)), id);
+    }
 
-        assertNull(latest.getStartTime());
+    private record ClaimState(int status, int executionVersion, LocalDateTime startTime) {
     }
 }

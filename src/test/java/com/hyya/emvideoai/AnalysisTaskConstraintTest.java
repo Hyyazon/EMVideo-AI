@@ -3,19 +3,42 @@ package com.hyya.emvideoai;
 
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.autoconfigure.EnableAutoConfiguration;
 import org.springframework.boot.test.context.SpringBootTest;
-import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.boot.test.context.TestComponent;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.dao.DataAccessException;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.test.context.ActiveProfiles;
+import org.springframework.test.context.DynamicPropertyRegistry;
+import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.sql.SQLException;
 import java.util.concurrent.ThreadLocalRandom;
 
 import static org.junit.jupiter.api.Assertions.*;
 
-@SpringBootTest
+@SpringBootTest(
+        classes = AnalysisTaskConstraintTest.ConstraintTestConfiguration.class,
+        webEnvironment = SpringBootTest.WebEnvironment.NONE,
+        properties = "app.scheduling.enabled=false"
+)
+@ActiveProfiles("test")
 @Transactional
 class AnalysisTaskConstraintTest {
+
+    @TestComponent
+    @Configuration(proxyBeanMethods = false)
+    @EnableAutoConfiguration
+    static class ConstraintTestConfiguration {
+    }
+
+    @DynamicPropertySource
+    static void configureIsolatedDatabase(DynamicPropertyRegistry registry) {
+        AnalysisTaskTestDatabase.configure(registry);
+    }
 
     @Autowired
     private JdbcTemplate jdbcTemplate;
@@ -24,6 +47,7 @@ class AnalysisTaskConstraintTest {
     private static final int RUNNING = 1;
     private static final int SUCCEEDED = 2;
     private static final int FAILED = 3;
+    private static final int MYSQL_CHECK_CONSTRAINT_VIOLATION = 3819;
 
     private static final long USER_ID = 1L;
 
@@ -212,10 +236,11 @@ class AnalysisTaskConstraintTest {
 
         long mediaId = newMediaId();
 
-        assertThrows(
-                DataIntegrityViolationException.class,
+        DataAccessException exception = assertThrows(
+                DataAccessException.class,
                 () -> insertTask(mediaId, 99)
         );
+        assertCheckConstraintViolation(exception, "chk_task_status");
     }
 
     // 10. CHECK约束禁止非法执行阶段
@@ -226,14 +251,22 @@ class AnalysisTaskConstraintTest {
 
         insertTask(mediaId, QUEUED);
 
-        assertThrows(
-                DataIntegrityViolationException.class,
+        DataAccessException exception = assertThrows(
+                DataAccessException.class,
                 () -> jdbcTemplate.update("""
                         UPDATE analysis_task
                         SET stage = 99
                         WHERE media_id = ?
                         """, mediaId)
         );
+        assertCheckConstraintViolation(exception, "chk_task_stage");
+    }
+
+    private static void assertCheckConstraintViolation(DataAccessException exception, String constraintName) {
+        SQLException cause = assertInstanceOf(SQLException.class, exception.getMostSpecificCause());
+        assertEquals("HY000", cause.getSQLState());
+        assertEquals(MYSQL_CHECK_CONSTRAINT_VIOLATION, cause.getErrorCode());
+        assertTrue(cause.getMessage().contains("'" + constraintName + "'"));
     }
 
     // 11. 验证生成列自动计算
