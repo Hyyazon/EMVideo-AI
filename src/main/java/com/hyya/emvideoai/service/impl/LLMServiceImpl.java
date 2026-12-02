@@ -9,7 +9,6 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 
-import java.util.List;
 import java.util.concurrent.Semaphore;
 
 @Slf4j
@@ -75,28 +74,10 @@ public class LLMServiceImpl implements LLMService {
     }
 
     private void validateSummary(VideoSummary summary) {
-        if (summary == null
-                || summary.summary() == null
-                || summary.summary().isBlank()
-                || summary.keywords() == null
-                || summary.keyPoints() == null) {
-            log.error("LLM返回内容为空");
+        if (!VideoSummary.isValid(summary)) {
+            log.error("LLM返回的结构化结果无效");
             throw new BusinessException(ErrorCode.LLM_INVALID_RESPONSE);
         }
-
-        if (containsInvalidElement(summary.keywords())
-                || containsInvalidElement(summary.keyPoints())) {
-
-            throw new BusinessException(
-                    ErrorCode.LLM_INVALID_RESPONSE);
-        }
-
-    }
-
-    private boolean containsInvalidElement(List<String> values) {
-        return values.stream()
-                .anyMatch(value ->
-                        value == null || value.isBlank());
     }
 
 

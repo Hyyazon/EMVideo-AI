@@ -2,9 +2,20 @@ package com.hyya.emvideoai.service.impl;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
+import com.baomidou.mybatisplus.core.metadata.IPage;
+import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.DeserializationFeature;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.hyya.emvideoai.common.PageResult;
 import com.hyya.emvideoai.config.SiliconFlowProperties;
+import com.hyya.emvideoai.domain.dto.AnalysisTaskDetailDTO;
+import com.hyya.emvideoai.domain.dto.AnalysisTaskPageQueryDTO;
+import com.hyya.emvideoai.domain.dto.VideoSummary;
 import com.hyya.emvideoai.domain.pojo.AnalysisTask;
 import com.hyya.emvideoai.domain.pojo.Media;
+import com.hyya.emvideoai.domain.vo.AnalysisTaskListVO;
+import com.hyya.emvideoai.domain.vo.AnalysisTaskVO;
 import com.hyya.emvideoai.enums.AnalysisTaskStage;
 import com.hyya.emvideoai.enums.AnalysisTaskStatus;
 import com.hyya.emvideoai.enums.ErrorCode;
@@ -16,10 +27,13 @@ import com.hyya.emvideoai.service.AnalysisTaskService;
 import com.hyya.emvideoai.utils.SecurityUtils;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.BeanUtils;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Objects;
 
 @Slf4j
@@ -32,6 +46,8 @@ public class AnalysisTaskServiceImpl implements AnalysisTaskService {
     private final AnalysisTaskMapper analysisTaskMapper;
 
     private final SiliconFlowProperties properties;
+
+    private final ObjectMapper objectMapper;
 
     private final static int maxRetryCount = 2;
 
@@ -208,6 +224,157 @@ public class AnalysisTaskServiceImpl implements AnalysisTaskService {
                 mediaId,
                 latestTask.getRetryCount() + 1
         );
+    }
+
+    @Override
+    public AnalysisTaskVO getTaskDetail(Long taskId) {
+
+        // 1. 校验任务ID
+        if (taskId == null || taskId <= 0) {
+            throw new BusinessException(ErrorCode.INVALID_REQUEST);
+        }
+
+        // 2. 获取当前登录用户ID
+        Long userId = SecurityUtils.getCurrentUserId();
+
+        // 3. 查询任务详情及媒体信息
+        AnalysisTaskDetailDTO task = analysisTaskMapper.selectOwnedVisibleTask(taskId, userId);
+
+        // 4. 查询结果为空，抛出 RESOURCE_NOT_FOUND
+        if (task == null) {
+            throw new BusinessException(ErrorCode.RESOURCE_NOT_FOUND);
+        }
+
+        // 5. 创建 AnalysisTaskVO 并复制普通属性
+        AnalysisTaskVO vo = new AnalysisTaskVO();
+        BeanUtils.copyProperties(task, vo);
+
+        // 6. 计算 retryable
+        vo.setRetryable(isRetryable(task));
+
+        // 7. 处理 resultJson 反序列化
+        vo.setResult(parseResult(task));
+
+        // 8. 返回 VO
+        return vo;
+    }
+
+    @Override
+    public PageResult<AnalysisTaskListVO> pageQuery(
+            AnalysisTaskPageQueryDTO query) {
+
+        // 1. 校验查询对象
+        if (query == null) {
+            throw new BusinessException(
+                    ErrorCode.INVALID_REQUEST);
+        }
+
+        // 2. 默认值兜底
+        if (query.getPage() == null) {
+            query.setPage(1);
+        }
+
+        if (query.getPageSize() == null) {
+            query.setPageSize(10);
+        }
+
+        // 3. 校验参数合法性
+        if (query.getPage() <= 0
+                || query.getPageSize() <= 0
+                || query.getPageSize() > 100
+                || (query.getMediaId() != null
+                && query.getMediaId() <= 0)
+                || (query.getStatus() != null
+                && (query.getStatus() < 0
+                || query.getStatus() > 3))) {
+
+            throw new BusinessException(
+                    ErrorCode.INVALID_REQUEST);
+        }
+
+        // 4. 获取当前登录用户ID
+        Long userId = SecurityUtils.getCurrentUserId();
+
+        // 5. 创建 MyBatis-Plus Page 对象
+        Page<AnalysisTaskDetailDTO> page =
+                new Page<>(query.getPage(), query.getPageSize());
+
+        // 6. 调用 Mapper 执行分页查询
+        IPage<AnalysisTaskDetailDTO> pageResult =
+                analysisTaskMapper.selectTaskPage(page, userId, query);
+
+        // 7. 将 DTO 列表转换为 VO 列表
+        List<AnalysisTaskDetailDTO> records = pageResult.getRecords();
+
+        List<AnalysisTaskListVO> result = new ArrayList<>();
+
+        for (AnalysisTaskDetailDTO record : records){
+
+            AnalysisTaskListVO vo = new AnalysisTaskListVO();
+            BeanUtils.copyProperties(record, vo);
+            // 7. 计算每条记录的 retryable
+            vo.setRetryable(isRetryable(record));
+
+            result.add(vo);
+
+        }
+
+        // 8. 封装 PageResult 并返回
+        return new PageResult<>(
+                pageResult.getTotal(),
+                pageResult.getCurrent(),
+                pageResult.getSize(),
+                result);
+
+    }
+
+    private VideoSummary parseResult(AnalysisTask task) {
+
+        // 未成功的任务不返回分析结果
+        if (!Objects.equals(task.getStatus(), AnalysisTaskStatus.SUCCESS.getCode())) {
+            return null;
+        }
+
+        // 获取 JSON
+        String resultJson = task.getResultJson();
+
+        // 成功任务必须存在分析结果
+        if (resultJson == null || resultJson.isBlank()) {
+
+            log.error("成功任务缺少分析结果，taskId={}", task.getId());
+            throw new BusinessException(ErrorCode.INTERNAL_SERVER_ERROR);
+        }
+
+        VideoSummary summary;
+
+        try {
+
+            summary = objectMapper.readerFor(VideoSummary.class)
+                    .with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
+                    .readValue(resultJson);
+
+        } catch (JsonProcessingException e) {
+
+            log.error("分析结果反序列化失败，taskId={}", task.getId(), e);
+
+            throw new BusinessException(ErrorCode.INTERNAL_SERVER_ERROR);
+        }
+
+        if (!VideoSummary.isValid(summary)) {
+
+            log.error("成功任务的结构化分析结果无效，taskId={}", task.getId());
+            throw new BusinessException(ErrorCode.INTERNAL_SERVER_ERROR);
+        }
+
+        return summary;
+    }
+
+    private boolean isRetryable(AnalysisTaskDetailDTO task) {
+
+        return Objects.equals(task.getStatus(), AnalysisTaskStatus.FAILED.getCode())
+                && task.getRetryCount() < maxRetryCount
+                && Objects.equals(task.getMediaStatus(), MediaStatus.AVAILABLE.getCode())
+                && Boolean.FALSE.equals(task.getHasActiveTask());
     }
 
 

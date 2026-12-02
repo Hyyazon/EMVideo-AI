@@ -16,4 +16,18 @@ public record VideoSummary(
         List<String> keyPoints
 
 ) {
+
+    public static boolean isValid(VideoSummary summary) {
+        return summary != null
+                && summary.summary() != null
+                && !summary.summary().isBlank()
+                && summary.keywords() != null
+                && summary.keyPoints() != null
+                && !containsInvalidElement(summary.keywords())
+                && !containsInvalidElement(summary.keyPoints());
+    }
+
+    private static boolean containsInvalidElement(List<String> values) {
+        return values.stream().anyMatch(value -> value == null || value.isBlank());
+    }
 }

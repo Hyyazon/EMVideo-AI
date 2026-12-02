@@ -1,6 +1,10 @@
 package com.hyya.emvideoai.mapper;
 
 import com.baomidou.mybatisplus.core.mapper.BaseMapper;
+import com.baomidou.mybatisplus.core.metadata.IPage;
+import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
+import com.hyya.emvideoai.domain.dto.AnalysisTaskDetailDTO;
+import com.hyya.emvideoai.domain.dto.AnalysisTaskPageQueryDTO;
 import com.hyya.emvideoai.domain.pojo.AnalysisTask;
 import org.apache.ibatis.annotations.*;
 
@@ -316,6 +320,82 @@ public interface AnalysisTaskMapper extends BaseMapper<AnalysisTask> {
         """)
     int deleteByMediaId(
             @Param("mediaId") Long mediaId
+    );
+
+    /**
+     * 根据任务ID和用户ID查询任务
+     * @param taskId 任务ID
+     * @param userId 用户ID
+     * @return 任务
+     */
+    @Select("""
+        SELECT t.*,
+           m.status AS media_status,
+           EXISTS (
+               SELECT 1
+               FROM analysis_task a
+               WHERE a.active_media_id = t.media_id
+           ) AS has_active_task
+        FROM analysis_task t
+        INNER JOIN media m ON t.media_id = m.id
+        WHERE t.id = #{taskId}
+          AND t.user_id = #{userId}
+          AND m.user_id = #{userId}
+          AND m.status != 3
+        """)
+    AnalysisTaskDetailDTO selectOwnedVisibleTask(
+            @Param("taskId") Long taskId,
+            @Param("userId") Long userId
+    );
+
+    /**
+     * 分页查询任务
+     * @param page 分页参数
+     * @param userId 用户ID
+     * @param query 查询参数
+     * @return 任务列表
+     */
+    @Select("""
+        <script>
+        SELECT t.id,
+               t.media_id,
+               t.status,
+               t.stage,
+               t.retry_count,
+               t.recovery_count,
+               t.error_code,
+               t.error_message,
+               t.start_time,
+               t.finish_time,
+               t.create_time,
+               t.update_time,
+               m.status AS media_status,
+               EXISTS (
+                   SELECT 1
+                   FROM analysis_task a
+                   WHERE a.active_media_id = t.media_id
+               ) AS has_active_task
+        FROM analysis_task t
+        INNER JOIN media m ON t.media_id = m.id
+        WHERE t.user_id = #{userId}
+          AND m.user_id = #{userId}
+          AND m.status != 3
+
+        <if test="query.mediaId != null">
+            AND t.media_id = #{query.mediaId}
+        </if>
+
+        <if test="query.status != null">
+            AND t.status = #{query.status}
+        </if>
+
+        ORDER BY t.create_time DESC, t.id DESC
+        </script>
+        """)
+    IPage<AnalysisTaskDetailDTO> selectTaskPage(
+            Page<AnalysisTaskDetailDTO> page,
+            @Param("userId") Long userId,
+            @Param("query") AnalysisTaskPageQueryDTO query
     );
 
 }

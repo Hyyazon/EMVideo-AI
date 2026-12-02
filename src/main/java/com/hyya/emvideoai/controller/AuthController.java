@@ -38,6 +38,7 @@ public class AuthController {
         return Result.success(userLoginVO);
     }
 
+    @Operation(summary = "获取当前用户ID")
     @GetMapping("/me")
     public Result<Long> getCurrentUserId() {
 
