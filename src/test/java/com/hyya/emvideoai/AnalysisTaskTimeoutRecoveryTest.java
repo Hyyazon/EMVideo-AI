@@ -9,17 +9,49 @@ import com.hyya.emvideoai.support.AnalysisTaskRecoveryService;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mybatis.spring.annotation.MapperScan;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.autoconfigure.EnableAutoConfiguration;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.context.TestComponent;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.context.annotation.Import;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.test.context.ActiveProfiles;
+import org.springframework.test.context.DynamicPropertyRegistry;
+import org.springframework.test.context.DynamicPropertySource;
 
-import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 import static org.junit.jupiter.api.Assertions.*;
 
-@SpringBootTest
+@SpringBootTest(
+        classes = AnalysisTaskTimeoutRecoveryTest.TimeoutTestConfiguration.class,
+        webEnvironment = SpringBootTest.WebEnvironment.NONE,
+        properties = "app.scheduling.enabled=false"
+)
+@ActiveProfiles("test")
 class AnalysisTaskTimeoutRecoveryTest {
+
+    @TestComponent
+    @Configuration(proxyBeanMethods = false)
+    @EnableAutoConfiguration
+    @MapperScan(basePackageClasses = AnalysisTaskMapper.class)
+    @Import({AnalysisTaskRecoveryService.class, AnalysisTaskExecutionRegistry.class, AnalysisSchedulerState.class})
+    static class TimeoutTestConfiguration {
+    }
+
+    @DynamicPropertySource
+    static void configureIsolatedDatabase(DynamicPropertyRegistry registry) {
+        AnalysisTaskTestDatabase.configure(registry);
+    }
+
+    private static final int TIMEOUT_MINUTES = 10;
 
     @Autowired
     private AnalysisTaskRecoveryService recoveryService;
@@ -32,6 +64,9 @@ class AnalysisTaskTimeoutRecoveryTest {
 
     @Autowired
     private AnalysisSchedulerState schedulerState;
+
+    @Autowired
+    private JdbcTemplate jdbcTemplate;
 
     private final List<Long> testTaskIds = new ArrayList<>();
 
@@ -53,7 +88,7 @@ class AnalysisTaskTimeoutRecoveryTest {
     private AnalysisTask createTask(
             int status,
             int recoveryCount,
-            LocalDateTime startTime) {
+            int minutesAgo) {
 
         AnalysisTask task = new AnalysisTask();
 
@@ -70,22 +105,32 @@ class AnalysisTaskTimeoutRecoveryTest {
         task.setTranscript("测试转录文本");
         task.setAsrModel("test-asr");
         task.setLlmModel("test-llm");
-        task.setStartTime(startTime);
-
         analysisTaskMapper.insert(task);
-
         testTaskIds.add(task.getId());
+        assertEquals(1, jdbcTemplate.update("""
+                UPDATE analysis_task
+                SET start_time = DATE_SUB(NOW(), INTERVAL ? MINUTE)
+                WHERE id = ?
+                """, minutesAgo, task.getId()));
 
         return task;
     }
 
     @Test
+    void shouldSelectOnlyOverdueRunningTasks() {
+        AnalysisTask justClaimed = createTask(0, 0, 20);
+        assertEquals(1, analysisTaskMapper.claimTask(justClaimed.getId()));
+        createTask(1, 0, 2);
+        AnalysisTask overdue = createTask(1, 0, 20);
+
+        assertEquals(List.of(overdue.getId()), analysisTaskMapper.selectTimeoutTasks(TIMEOUT_MINUTES)
+                .stream().map(AnalysisTask::getId).toList());
+    }
+
+    @Test
     void shouldRecoverTimeoutTask() {
 
-        AnalysisTask task = createTask(
-                1, 0,
-                LocalDateTime.now().minusMinutes(20)
-        );
+        AnalysisTask task = createTask(1, 0, 20);
 
         recoveryService.recoverTimeoutTasks();
 
@@ -97,7 +142,7 @@ class AnalysisTaskTimeoutRecoveryTest {
 
         assertEquals(1, actual.getRecoveryCount());
         assertEquals(1, actual.getRetryCount());
-        assertEquals(2, actual.getExecutionVersion());
+        assertEquals(3, actual.getExecutionVersion());
 
         assertEquals("测试转录文本", actual.getTranscript());
 
@@ -110,10 +155,7 @@ class AnalysisTaskTimeoutRecoveryTest {
     @Test
     void shouldNotRecoverExecutingTask() {
 
-        AnalysisTask task = createTask(
-                1, 0,
-                LocalDateTime.now().minusMinutes(20)
-        );
+        AnalysisTask task = createTask(1, 0, 20);
 
         // 模拟 Worker 已经获取本地执行资格
         assertTrue(executionRegistry.register(task.getId()));
@@ -136,10 +178,7 @@ class AnalysisTaskTimeoutRecoveryTest {
     @Test
     void shouldFailTaskWhenRecoveryLimitReached() {
 
-        AnalysisTask task = createTask(
-                1, 1,
-                LocalDateTime.now().minusMinutes(20)
-        );
+        AnalysisTask task = createTask(1, 1, 20);
 
         recoveryService.recoverTimeoutTasks();
 
@@ -166,10 +205,7 @@ class AnalysisTaskTimeoutRecoveryTest {
     @Test
     void shouldIgnoreTaskBeforeTimeout() {
 
-        AnalysisTask task = createTask(
-                1, 0,
-                LocalDateTime.now().minusMinutes(2)
-        );
+        AnalysisTask task = createTask(1, 0, 2);
 
         recoveryService.recoverTimeoutTasks();
 
@@ -183,15 +219,9 @@ class AnalysisTaskTimeoutRecoveryTest {
     @Test
     void shouldIgnoreNonRunningTasks() {
 
-        AnalysisTask queued = createTask(
-                0, 0,
-                LocalDateTime.now().minusMinutes(20)
-        );
+        AnalysisTask queued = createTask(0, 0, 20);
 
-        AnalysisTask succeeded = createTask(
-                2, 0,
-                LocalDateTime.now().minusMinutes(20)
-        );
+        AnalysisTask succeeded = createTask(2, 0, 20);
 
         recoveryService.recoverTimeoutTasks();
 
@@ -209,37 +239,51 @@ class AnalysisTaskTimeoutRecoveryTest {
     }
 
     @Test
-    void shouldRejectStaleExecutionVersion() {
+    void shouldRejectBothUpdatesWhenExecutionVersionChangesAfterSelect()
+            throws InterruptedException, ExecutionException, TimeoutException {
+        createTask(1, 0, 20);
+        createTask(1, 1, 20);
+        List<AnalysisTask> candidates = analysisTaskMapper.selectTimeoutTasks(TIMEOUT_MINUTES);
+        assertEquals(2, candidates.size());
 
-        AnalysisTask task = createTask(
-                1, 0,
-                LocalDateTime.now().minusMinutes(20)
-        );
+        CompletableFuture.runAsync(() -> assertEquals(2, jdbcTemplate.update("""
+                UPDATE analysis_task SET execution_version = execution_version + 1 WHERE id IN (?, ?)
+                """, candidates.get(0).getId(), candidates.get(1).getId()))).get(10, TimeUnit.SECONDS);
 
-        int affectedRows =
-                analysisTaskMapper.recoverTimeoutTask(
-                        task.getId(),
-                        task.getExecutionVersion() - 1,
-                        LocalDateTime.now().minusMinutes(10),
-                        1
-                );
+        assertTimeoutUpdatesSkipped(candidates.get(0), candidates.get(1));
+    }
 
-        assertEquals(0, affectedRows);
+    @Test
+    void shouldRecheckDatabaseTimeBeforeBothUpdates()
+            throws InterruptedException, ExecutionException, TimeoutException {
+        createTask(1, 0, 20);
+        createTask(1, 1, 20);
+        List<AnalysisTask> candidates = analysisTaskMapper.selectTimeoutTasks(TIMEOUT_MINUTES);
+        assertEquals(2, candidates.size());
 
-        AnalysisTask actual =
-                analysisTaskMapper.selectById(task.getId());
+        CompletableFuture.runAsync(() -> assertEquals(2, jdbcTemplate.update("""
+                UPDATE analysis_task SET start_time = NOW() WHERE id IN (?, ?)
+                """, candidates.get(0).getId(), candidates.get(1).getId()))).get(10, TimeUnit.SECONDS);
 
-        assertEquals(1, actual.getStatus());
-        assertEquals(0, actual.getRecoveryCount());
+        assertTimeoutUpdatesSkipped(candidates.get(0), candidates.get(1));
+    }
+
+    private void assertTimeoutUpdatesSkipped(AnalysisTask recoverCandidate, AnalysisTask failCandidate) {
+        assertEquals(0, recoverCandidate.getRecoveryCount());
+        assertEquals(1, failCandidate.getRecoveryCount());
+        assertEquals(0, analysisTaskMapper.recoverTimeoutTask(
+                recoverCandidate.getId(), recoverCandidate.getExecutionVersion(), TIMEOUT_MINUTES, 1));
+        assertEquals(0, analysisTaskMapper.failTimeoutTask(
+                failCandidate.getId(), failCandidate.getExecutionVersion(), TIMEOUT_MINUTES, 1,
+                ErrorCode.TASK_EXECUTION_TIMEOUT.getCode(), ErrorCode.TASK_EXECUTION_TIMEOUT.getMessage()));
+        assertEquals(1, analysisTaskMapper.selectById(recoverCandidate.getId()).getStatus());
+        assertEquals(1, analysisTaskMapper.selectById(failCandidate.getId()).getStatus());
     }
 
     @Test
     void shouldNotRecoverSameTaskTwice() {
 
-        AnalysisTask task = createTask(
-                1, 0,
-                LocalDateTime.now().minusMinutes(20)
-        );
+        AnalysisTask task = createTask(1, 0, 20);
 
         recoveryService.recoverTimeoutTasks();
         recoveryService.recoverTimeoutTasks();

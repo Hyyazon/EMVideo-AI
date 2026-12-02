@@ -3,24 +3,35 @@ package com.hyya.emvideoai;
 import com.hyya.emvideoai.domain.pojo.AnalysisTask;
 import com.hyya.emvideoai.domain.pojo.Media;
 import com.hyya.emvideoai.enums.ErrorCode;
+import com.hyya.emvideoai.enums.MediaStatus;
 import com.hyya.emvideoai.exception.BusinessException;
+import com.hyya.emvideoai.infrastructure.media.FFprobeService;
+import com.hyya.emvideoai.infrastructure.process.ProcessExecutor;
 import com.hyya.emvideoai.mapper.AnalysisTaskMapper;
 import com.hyya.emvideoai.mapper.MediaMapper;
 import com.hyya.emvideoai.service.MediaService;
 import com.hyya.emvideoai.service.ObjectStorageService;
+import com.hyya.emvideoai.service.impl.MediaServiceImpl;
 import com.hyya.emvideoai.support.MediaDeletionTransactionService;
 import com.hyya.emvideoai.utils.SecurityUtils;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.mybatis.spring.annotation.MapperScan;
 import org.mockito.MockedStatic;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.autoconfigure.EnableAutoConfiguration;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.context.TestComponent;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.context.annotation.Import;
 import org.springframework.dao.DataAccessResourceFailureException;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.test.context.ActiveProfiles;
+import org.springframework.test.context.DynamicPropertyRegistry;
+import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 
-import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
@@ -28,8 +39,26 @@ import java.util.UUID;
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
 
-@SpringBootTest
+@SpringBootTest(
+        classes = MediaDeletionRecoveryTest.RecoveryTestConfiguration.class,
+        webEnvironment = SpringBootTest.WebEnvironment.NONE,
+        properties = "app.scheduling.enabled=false"
+)
+@ActiveProfiles("test")
 class MediaDeletionRecoveryTest {
+
+    @TestComponent
+    @Configuration(proxyBeanMethods = false)
+    @EnableAutoConfiguration
+    @MapperScan(basePackageClasses = MediaMapper.class)
+    @Import({MediaServiceImpl.class, MediaDeletionTransactionService.class, FFprobeService.class, ProcessExecutor.class})
+    static class RecoveryTestConfiguration {
+    }
+
+    @DynamicPropertySource
+    static void configureIsolatedDatabase(DynamicPropertyRegistry registry) {
+        AnalysisTaskTestDatabase.configure(registry);
+    }
 
     @Autowired
     private MediaService mediaService;
@@ -111,17 +140,37 @@ class MediaDeletionRecoveryTest {
         return task;
     }
 
-    private void makeDeletionExpired(Long mediaId) throws SQLException {
-
-        jdbcTemplate.update("""
+    private void setUpdateTimeAge(Long mediaId, int minutesAgo) {
+        assertEquals(1, jdbcTemplate.update("""
                 UPDATE media
-                SET update_time = DATE_SUB(NOW(), INTERVAL 20 MINUTE)
+                SET update_time = DATE_SUB(NOW(), INTERVAL ? MINUTE)
                 WHERE id = ?
-                """, mediaId);
+                """, minutesAgo, mediaId));
     }
 
     @Test
-    void shouldRecoverAfterMinioDeletionFailure() throws SQLException {
+    void shouldKeepRecentlyMarkedMediaUntilRecoveryDelayElapses() {
+        Media media = createMedia();
+        setUpdateTimeAge(media.getId(), 20);
+
+        deletionService.prepareDeletion(media.getId(), USER_ID);
+
+        assertEquals(Boolean.TRUE, jdbcTemplate.queryForObject("""
+                SELECT update_time BETWEEN DATE_SUB(NOW(), INTERVAL 1 MINUTE) AND NOW()
+                FROM media WHERE id = ?
+                """, Boolean.class, media.getId()));
+
+        setUpdateTimeAge(media.getId(), 2);
+        mediaService.recoverDeletingMedia();
+
+        Media actual = mediaMapper.selectById(media.getId());
+        assertNotNull(actual);
+        assertEquals(MediaStatus.DELETING.getCode(), actual.getStatus());
+        verify(objectStorageService, never()).delete(media.getObjectKey());
+    }
+
+    @Test
+    void shouldRecoverAfterMinioDeletionFailure() {
 
         Media media = createMedia();
 
@@ -162,7 +211,7 @@ class MediaDeletionRecoveryTest {
         );
 
         // 4. 模拟超过补偿时间
-        makeDeletionExpired(media.getId());
+        setUpdateTimeAge(media.getId(), 20);
 
         // 5. 手动执行补偿
         mediaService.recoverDeletingMedia();
@@ -180,7 +229,7 @@ class MediaDeletionRecoveryTest {
     }
 
     @Test
-    void shouldRollbackDatabaseDeletionAndRecover() throws SQLException {
+    void shouldRollbackDatabaseDeletionAndRecover() {
 
         Media media = createMedia();
 
@@ -230,7 +279,7 @@ class MediaDeletionRecoveryTest {
                 .deleteById(media.getId());
 
         // 7. 模拟超过补偿时间
-        makeDeletionExpired(media.getId());
+        setUpdateTimeAge(media.getId(), 20);
 
         // 8. 执行补偿
         mediaService.recoverDeletingMedia();

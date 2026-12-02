@@ -29,7 +29,6 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.time.LocalDateTime;
 import java.util.*;
 
 @Slf4j
@@ -48,6 +47,8 @@ public class MediaServiceImpl implements MediaService {
     private static final long MAX_FILE_SIZE = 100L * 1024 * 1024;
 
     private static final int PLAY_URL_EXPIRY_SECONDS = 300;
+
+    private static final int DELETION_RECOVERY_DELAY_MINUTES = 10;
 
     public static final int MAX_DURATION_MS = 1000 * 60 * 5;
 
@@ -509,12 +510,10 @@ public class MediaServiceImpl implements MediaService {
     @Override
     public void recoverDeletingMedia() {
 
-        // 查询状态为deleting，且十分钟还没删除的视频记录，每次最多100条
-        LocalDateTime cutoffTime = LocalDateTime.now().minusMinutes(10);
-
+        // 按数据库时间筛选删除中超过十分钟的媒体，每批最多处理 100 条
         LambdaQueryWrapper<Media> wrapper = new LambdaQueryWrapper<Media>()
                 .eq(Media::getStatus, MediaStatus.DELETING.getCode())
-                .lt(Media::getUpdateTime, cutoffTime)
+                .apply("update_time < DATE_SUB(NOW(), INTERVAL {0} MINUTE)", DELETION_RECOVERY_DELAY_MINUTES)
                 .orderByAsc(Media::getUpdateTime, Media::getId)
                 .last("LIMIT 100");
 

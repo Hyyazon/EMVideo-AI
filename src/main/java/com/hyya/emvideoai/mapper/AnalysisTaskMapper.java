@@ -4,7 +4,6 @@ import com.baomidou.mybatisplus.core.mapper.BaseMapper;
 import com.hyya.emvideoai.domain.pojo.AnalysisTask;
 import org.apache.ibatis.annotations.*;
 
-import java.time.LocalDateTime;
 import java.util.List;
 
 
@@ -225,7 +224,7 @@ public interface AnalysisTaskMapper extends BaseMapper<AnalysisTask> {
 
     /**
      * 查询超时任务
-     * @param deadline 截止时间
+     * @param timeoutMinutes 超时分钟数
      * @return 任务列表
      */
     @Select("""
@@ -235,19 +234,19 @@ public interface AnalysisTaskMapper extends BaseMapper<AnalysisTask> {
                start_time
         FROM analysis_task
         WHERE status = 1
-          AND start_time <= #{deadline}
+          AND start_time <= DATE_SUB(NOW(), INTERVAL #{timeoutMinutes} MINUTE)
         ORDER BY start_time , id
         LIMIT 100
         """)
     List<AnalysisTask> selectTimeoutTasks(
-            @Param("deadline") LocalDateTime deadline
+            @Param("timeoutMinutes") int timeoutMinutes
     );
 
     /**
      * 恢复超时任务
      * @param taskId 任务ID
      * @param executionVersion 执行版本
-     * @param deadline 截止时间
+     * @param timeoutMinutes 超时分钟数
      * @param maxRecoveryCount 恢复次数上限
      * @return 受影响行数
      */
@@ -256,6 +255,7 @@ public interface AnalysisTaskMapper extends BaseMapper<AnalysisTask> {
         SET status = 0,
             stage = 0,
             recovery_count = recovery_count + 1,
+            execution_version = execution_version + 1,
             result_json = null,
             error_code = null,
             error_message = null,
@@ -263,14 +263,14 @@ public interface AnalysisTaskMapper extends BaseMapper<AnalysisTask> {
             finish_time = null
         WHERE id = #{taskId}
           AND status = 1
-          AND start_time <= #{deadline}
+          AND start_time <= DATE_SUB(NOW(), INTERVAL #{timeoutMinutes} MINUTE)
           AND recovery_count < #{maxRecoveryCount}
           AND execution_version = #{executionVersion}
         """)
     int recoverTimeoutTask(
             @Param("taskId") Long taskId,
             @Param("executionVersion") Integer executionVersion,
-            @Param("deadline") LocalDateTime deadline,
+            @Param("timeoutMinutes") int timeoutMinutes,
             @Param("maxRecoveryCount") int maxRecoveryCount
     );
 
@@ -278,7 +278,7 @@ public interface AnalysisTaskMapper extends BaseMapper<AnalysisTask> {
      * 标记超时任务为失败
      * @param taskId 任务ID
      * @param executionVersion 执行版本
-     * @param deadline 截止时间
+     * @param timeoutMinutes 超时分钟数
      * @param maxRecoveryCount 恢复次数上限
      * @param errorCode 错误码
      * @param errorMessage 错误信息
@@ -292,14 +292,14 @@ public interface AnalysisTaskMapper extends BaseMapper<AnalysisTask> {
             error_message = #{errorMessage}
         WHERE id = #{taskId}
           AND status = 1
-          AND start_time <= #{deadline}
+          AND start_time <= DATE_SUB(NOW(), INTERVAL #{timeoutMinutes} MINUTE)
           AND recovery_count >= #{maxRecoveryCount}
           AND execution_version = #{executionVersion}
         """)
     int failTimeoutTask(
             @Param("taskId") Long taskId,
             @Param("executionVersion") Integer executionVersion,
-            @Param("deadline") LocalDateTime deadline,
+            @Param("timeoutMinutes") int timeoutMinutes,
             @Param("maxRecoveryCount") int maxRecoveryCount,
             @Param("errorCode") int errorCode,
             @Param("errorMessage") String errorMessage

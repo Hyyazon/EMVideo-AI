@@ -9,7 +9,6 @@ import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
-import java.time.LocalDateTime;
 import java.util.List;
 
 @Slf4j
@@ -25,7 +24,7 @@ public class AnalysisTaskRecoveryService {
 
     private static final int MAX_RECOVERY_COUNT = 1;
 
-    private static final long TASK_TIMEOUT_MINUTES = 10;
+    private static final int TASK_TIMEOUT_MINUTES = 10;
 
     private static final long SCAN_INTERVAL_MS = 60_000;
 
@@ -54,16 +53,13 @@ public class AnalysisTaskRecoveryService {
             return;
         }
 
-        // 2. 计算超时截止时间 deadline
-        LocalDateTime deadline = LocalDateTime.now().minusMinutes(TASK_TIMEOUT_MINUTES);
+        // 2. 使用数据库时间查询超时任务
+        List<AnalysisTask> timeoutTasks = analysisTaskMapper.selectTimeoutTasks(TASK_TIMEOUT_MINUTES);
 
-        // 3. 查询超时任务列表
-        List<AnalysisTask> timeoutTasks = analysisTaskMapper.selectTimeoutTasks(deadline);
-
-        // 4. 遍历超时任务
+        // 3. 遍历超时任务
         for (AnalysisTask task : timeoutTasks) {
             try {
-                recoverSingleTimeoutTask(task, deadline);
+                recoverSingleTimeoutTask(task);
             } catch (Exception e) {
                 log.error("恢复超时任务发生异常，taskId={}", task.getId(), e);
             }
@@ -72,9 +68,7 @@ public class AnalysisTaskRecoveryService {
 
     }
 
-    private void recoverSingleTimeoutTask(
-            AnalysisTask task,
-            LocalDateTime deadline) {
+    private void recoverSingleTimeoutTask(AnalysisTask task) {
 
         Long taskId = task.getId();
 
@@ -94,7 +88,7 @@ public class AnalysisTaskRecoveryService {
                 affectedRows = analysisTaskMapper.recoverTimeoutTask(
                         taskId,
                         task.getExecutionVersion(),
-                        deadline,
+                        TASK_TIMEOUT_MINUTES,
                         MAX_RECOVERY_COUNT
                 );
 
@@ -107,7 +101,7 @@ public class AnalysisTaskRecoveryService {
                 affectedRows = analysisTaskMapper.failTimeoutTask(
                         taskId,
                         task.getExecutionVersion(),
-                        deadline,
+                        TASK_TIMEOUT_MINUTES,
                         MAX_RECOVERY_COUNT,
                         ErrorCode.TASK_EXECUTION_TIMEOUT.getCode(),
                         ErrorCode.TASK_EXECUTION_TIMEOUT.getMessage()

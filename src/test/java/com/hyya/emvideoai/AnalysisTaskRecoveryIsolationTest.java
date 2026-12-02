@@ -2,7 +2,6 @@ package com.hyya.emvideoai;
 
 import org.junit.jupiter.api.Test;
 
-import java.time.LocalDateTime;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -45,15 +44,14 @@ class AnalysisTaskRecoveryIsolationTest {
         AnalysisTask task2 = createTask(1002L);
         AnalysisTask task3 = createTask(1003L);
 
-        when(mapper.selectTimeoutTasks(
-                any(LocalDateTime.class)))
+        when(mapper.selectTimeoutTasks(10))
                 .thenReturn(List.of(task1, task2, task3));
 
         // 2. 第一个任务恢复成功
         when(mapper.recoverTimeoutTask(
                 eq(1001L),
                 eq(1),
-                any(LocalDateTime.class),
+                eq(10),
                 eq(1)
         )).thenReturn(1);
 
@@ -61,7 +59,7 @@ class AnalysisTaskRecoveryIsolationTest {
         when(mapper.recoverTimeoutTask(
                 eq(1002L),
                 eq(1),
-                any(LocalDateTime.class),
+                eq(10),
                 eq(1)
         )).thenThrow(
                 new RuntimeException("模拟数据库异常")
@@ -71,7 +69,7 @@ class AnalysisTaskRecoveryIsolationTest {
         when(mapper.recoverTimeoutTask(
                 eq(1003L),
                 eq(1),
-                any(LocalDateTime.class),
+                eq(10),
                 eq(1)
         )).thenReturn(1);
 
@@ -87,7 +85,7 @@ class AnalysisTaskRecoveryIsolationTest {
                     .recoverTimeoutTask(
                             eq(taskId),
                             eq(1),
-                            any(LocalDateTime.class),
+                            eq(10),
                             eq(1)
                     );
 
@@ -104,10 +102,6 @@ class AnalysisTaskRecoveryIsolationTest {
         task.setStatus(1);
         task.setRecoveryCount(0);
         task.setExecutionVersion(1);
-
-        task.setStartTime(
-                LocalDateTime.now().minusMinutes(20)
-        );
 
         return task;
     }
