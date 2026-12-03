@@ -34,6 +34,11 @@ import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 
+import javax.sql.DataSource;
+import java.sql.Connection;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Statement;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.List;
@@ -70,6 +75,9 @@ class AnalysisTaskQueryTest {
     @Autowired
     private ApplicationContext context;
 
+    @Autowired
+    private DataSource dataSource;
+
     private static final Long USER_ID = 900000001L;
 
     private static final Long OTHER_USER_ID = 900000002L;
@@ -85,6 +93,29 @@ class AnalysisTaskQueryTest {
     void shouldDisableSchedulingAndStartupRecovery() {
         assertTrue(context.getBeansOfType(ScheduledAnnotationBeanPostProcessor.class).isEmpty());
         assertTrue(context.getBeansOfType(AnalysisTaskRecoveryRunner.class).isEmpty());
+    }
+
+    @Test
+    void shouldInitializeEveryDatabaseConnectionInUtc() throws SQLException {
+        try (Connection first = dataSource.getConnection(); Connection second = dataSource.getConnection()) {
+            assertNotEquals(assertUtcSession(first), assertUtcSession(second));
+        }
+    }
+
+    private long assertUtcSession(Connection connection) throws SQLException {
+        try (Statement statement = connection.createStatement(); ResultSet row = statement.executeQuery("""
+                SELECT CONNECTION_ID(), @@session.time_zone, NOW(6), UTC_TIMESTAMP(6), CURRENT_TIMESTAMP(6),
+                       CAST('2026-12-03 11:05:38.123456' AS DATETIME(6))
+                """)) {
+            assertTrue(row.next());
+            assertEquals("+00:00", row.getString(2));
+            LocalDateTime utc = row.getObject(4, LocalDateTime.class);
+            assertEquals(utc, row.getObject(3, LocalDateTime.class));
+            assertEquals(utc, row.getObject(5, LocalDateTime.class));
+            assertEquals(LocalDateTime.of(2026, 12, 3, 11, 5, 38, 123_456_000),
+                    row.getObject(6, LocalDateTime.class));
+            return row.getLong(1);
+        }
     }
 
     @AfterEach
