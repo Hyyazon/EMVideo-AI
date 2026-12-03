@@ -26,8 +26,7 @@ export function createAppRouter(auth: ReturnType<typeof useAuthStore>): Router {
           {
             path: 'videos',
             name: 'videos',
-            component: () => import('@/components/WorkspacePlaceholder.vue'),
-            props: { title: '视频库', description: '上传、播放和管理视频的界面将在下一阶段接入。' },
+            component: () => import('@/views/VideoLibraryView.vue'),
           },
           { path: 'videos/:id', name: 'video-detail', component: () => import('@/views/VideoDetailView.vue'), props: true },
           {

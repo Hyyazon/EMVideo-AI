@@ -1,11 +1,21 @@
+import type { AxiosProgressEvent } from 'axios'
 import type { PageResult } from '@/types/common'
 import type { MediaPageQuery, MediaPlayVO, MediaVO } from '@/types/media'
 import { authenticatedClient, requestData, requestVoid } from './http'
 
-export function uploadMedia(file: File): Promise<MediaVO> {
+export function uploadMedia(
+  file: File,
+  onUploadProgress?: (event: AxiosProgressEvent) => void,
+): Promise<MediaVO> {
   const data = new FormData()
   data.append('file', file)
-  return requestData<MediaVO>(authenticatedClient, { method: 'POST', url: '/media', data, timeout: 300_000 })
+  return requestData<MediaVO>(authenticatedClient, {
+    method: 'POST',
+    url: '/media',
+    data,
+    timeout: 300_000,
+    onUploadProgress,
+  })
 }
 
 export function getMediaPage(params: MediaPageQuery): Promise<PageResult<MediaVO>> {
