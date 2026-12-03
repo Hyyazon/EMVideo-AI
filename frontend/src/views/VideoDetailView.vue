@@ -1,19 +1,25 @@
 <script setup lang="ts">
-import { ElButton, ElMessage, ElSkeleton } from 'element-plus'
-import { onBeforeUnmount, ref, shallowRef, watch } from 'vue'
+import { ElButton, ElDialog, ElMessage, ElSkeleton } from 'element-plus'
+import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import { useRouter } from 'vue-router'
+import { getAnalysisTaskPage, submitAnalysisTask } from '@/api/analysis'
 import { ApiError } from '@/api/http'
 import { getMedia, getMediaPlayUrl } from '@/api/media'
 import MediaDeleteDialog from '@/components/MediaDeleteDialog.vue'
 import MediaStatusTag from '@/components/MediaStatusTag.vue'
+import { AnalysisTaskStatus } from '@/types/analysis'
+import type { AnalysisTaskListVO } from '@/types/analysis'
 import { MediaStatus } from '@/types/media'
 import type { MediaVO } from '@/types/media'
+import { analysisStatusDisplay } from '@/utils/analysis-task-display'
 import { formatFileSize } from '@/utils/format-file-size'
 import { formatDuration, formatUploadTime } from '@/utils/format-media'
 import { canDeleteMedia } from '@/utils/media-deletion'
 import type { MediaDeletionResult } from '@/utils/media-deletion'
 import 'element-plus/theme-chalk/el-button.css'
+import 'element-plus/theme-chalk/el-dialog.css'
 import 'element-plus/theme-chalk/el-message.css'
+import 'element-plus/theme-chalk/el-overlay.css'
 import 'element-plus/theme-chalk/el-skeleton.css'
 import 'element-plus/theme-chalk/el-skeleton-item.css'
 
@@ -32,6 +38,8 @@ interface PlaybackSource {
   requestId: number
 }
 
+type AnalysisSubmission = 'submitting' | 'checking' | 'unconfirmed' | 'history-checked'
+
 const unavailableMessage = '视频不存在或当前账号无权访问。'
 const expiredMessage = '播放地址已过期，请重新获取后播放。'
 const media = shallowRef<MediaVO | null>(null)
@@ -39,6 +47,13 @@ const detailLoading = ref<boolean>(true)
 const detailProblem = shallowRef<DetailProblem | null>(null)
 const deleteTarget = shallowRef<MediaVO | null>(null)
 const deletionNotice = ref<string>('')
+const analysisSubmission = ref<AnalysisSubmission | null>(null)
+const analysisBusy = computed<boolean>(() => analysisSubmission.value === 'submitting' || analysisSubmission.value === 'checking')
+const analysisError = ref<string>('')
+const latestAnalysisTask = shallowRef<AnalysisTaskListVO | null>(null)
+const newAnalysisConfirmOpen = ref<boolean>(false)
+const canRecheckAnalysis = computed<boolean>(() =>
+  analysisSubmission.value === 'unconfirmed' || analysisSubmission.value === 'history-checked')
 
 const player = shallowRef<HTMLVideoElement | null>(null)
 const source = shallowRef<PlaybackSource | null>(null)
@@ -152,6 +167,10 @@ async function loadDetail(rawId: string): Promise<void> {
   releasePlayback()
   deleteTarget.value = null
   deletionNotice.value = ''
+  analysisSubmission.value = null
+  analysisError.value = ''
+  latestAnalysisTask.value = null
+  newAnalysisConfirmOpen.value = false
   media.value = null
   detailProblem.value = null
   const mediaId = Number(rawId)
@@ -180,6 +199,111 @@ async function loadDetail(rawId: string): Promise<void> {
   } finally {
     if (requestId === detailRequest) {
       detailLoading.value = false
+    }
+  }
+}
+
+function isUncertainSubmission(error: ApiError): boolean {
+  const status = error.status
+  return status === null || status === 408 || status >= 500
+    || (status >= 200 && status < 300 && error.code === null)
+}
+
+async function checkAnalysisSubmission(): Promise<void> {
+  const current = media.value
+  if (!current || analysisSubmission.value === 'checking' || deleteTarget.value) {
+    return
+  }
+  const requestId = detailRequest
+  analysisSubmission.value = 'checking'
+  analysisError.value = ''
+  latestAnalysisTask.value = null
+  try {
+    // 先查排队任务，再查运行中任务，以覆盖核对期间从排队进入运行的情况。
+    for (const status of [AnalysisTaskStatus.QUEUED, AnalysisTaskStatus.RUNNING]) {
+      const result = await getAnalysisTaskPage({ mediaId: current.id, page: 1, pageSize: 1, status })
+      if (requestId !== detailRequest) {
+        return
+      }
+      const activeTask = result.records[0]
+      if (activeTask) {
+        await router.push({ name: 'analysis-task-detail', params: { taskId: activeTask.id } })
+        return
+      }
+    }
+    const history = await getAnalysisTaskPage({ mediaId: current.id, page: 1, pageSize: 1 })
+    if (requestId !== detailRequest) {
+      return
+    }
+    latestAnalysisTask.value = history.records[0] ?? null
+    analysisSubmission.value = 'history-checked'
+  } catch (error) {
+    if (!(error instanceof ApiError)) {
+      throw error
+    }
+    if (requestId === detailRequest) {
+      analysisError.value = `提交结果未确认，查询分析任务失败。${error.message}请重新核对提交结果。`
+    }
+  } finally {
+    if (requestId === detailRequest && analysisSubmission.value === 'checking') {
+      analysisSubmission.value = 'unconfirmed'
+    }
+  }
+}
+
+function recheckAnalysisSubmission(): void {
+  if (canRecheckAnalysis.value && !newAnalysisConfirmOpen.value) {
+    void checkAnalysisSubmission()
+  }
+}
+
+function requestAnalysis(): void {
+  if (analysisSubmission.value === 'history-checked') {
+    newAnalysisConfirmOpen.value = true
+    return
+  }
+  void startAnalysis()
+}
+
+async function startAnalysis(): Promise<void> {
+  const current = media.value
+  const previousSubmission = analysisSubmission.value
+  if (current?.status !== MediaStatus.AVAILABLE || analysisBusy.value
+    || previousSubmission === 'unconfirmed' || deleteTarget.value
+    || (previousSubmission === 'history-checked' && !newAnalysisConfirmOpen.value)) {
+    return
+  }
+  const requestId = detailRequest
+  analysisSubmission.value = 'submitting'
+  newAnalysisConfirmOpen.value = false
+  analysisError.value = ''
+  try {
+    const taskId = await submitAnalysisTask(current.id)
+    if (requestId !== detailRequest) {
+      return
+    }
+    if (!Number.isSafeInteger(taskId) || taskId < 1) {
+      throw new ApiError('服务器返回了无效的任务编号，无法确认提交结果。', 200, null)
+    }
+    await router.push({ name: 'analysis-task-detail', params: { taskId } })
+  } catch (error) {
+    if (!(error instanceof ApiError)) {
+      throw error
+    }
+    if (requestId === detailRequest) {
+      if (error.code === 1006 || error.status === 404) {
+        analysisError.value = unavailableMessage
+      } else if (error.code === 2001) {
+        analysisError.value = '当前视频不可用，请刷新详情后再试。'
+      } else if (isUncertainSubmission(error)) {
+        await checkAnalysisSubmission()
+      } else {
+        analysisError.value = error.message
+      }
+    }
+  } finally {
+    if (requestId === detailRequest && analysisSubmission.value === 'submitting') {
+      analysisSubmission.value = previousSubmission
     }
   }
 }
@@ -255,11 +379,37 @@ onBeforeUnmount(() => {
         <RouterLink :to="{ name: 'videos' }">返回视频库</RouterLink>
         <h1 id="video-detail-title">{{ media?.mediaName ?? '视频详情' }}</h1>
       </div>
-      <ElButton v-if="media" type="danger" plain :disabled="!canDeleteMedia(media.status) || !!deleteTarget"
-        @click="deleteTarget = media">删除视频</ElButton>
+      <div v-if="media" class="detail-actions">
+        <ElButton v-if="media.status === MediaStatus.AVAILABLE" type="primary"
+          :loading="analysisBusy" :disabled="analysisBusy || analysisSubmission === 'unconfirmed' || !!deleteTarget"
+          @click="requestAnalysis">
+          {{ analysisSubmission === 'history-checked' ? '发起新的分析' : '开始分析' }}
+        </ElButton>
+        <ElButton v-if="canRecheckAnalysis" :disabled="!!deleteTarget"
+          @click="recheckAnalysisSubmission">重新核对提交结果</ElButton>
+        <ElButton type="danger" plain :disabled="!canDeleteMedia(media.status) || !!deleteTarget || analysisBusy"
+          @click="deleteTarget = media">删除视频</ElButton>
+      </div>
     </header>
     <MediaDeleteDialog :key="id" v-model:media="deleteTarget" @resolved="applyDeletionResult" />
     <p v-if="deletionNotice" class="notice detail-deletion-notice" role="status">{{ deletionNotice }}</p>
+    <p v-if="analysisSubmission === 'checking'" class="notice detail-analysis-error" role="status">
+      提交结果暂未确认，正在查询该视频的分析任务…
+    </p>
+    <p v-if="analysisError" class="notice notice--error detail-analysis-error" role="alert">{{ analysisError }}</p>
+    <div v-if="analysisSubmission === 'history-checked'" class="notice detail-analysis-review">
+      <p role="status">
+        {{ latestAnalysisTask ? '提交结果仍未确认。请打开最近一条分析任务核对。'
+          : '暂未查到该视频的分析历史，提交结果仍未确认。' }}
+      </p>
+      <div v-if="latestAnalysisTask" class="analysis-task-summary">
+        <RouterLink :to="{ name: 'analysis-task-detail', params: { taskId: latestAnalysisTask.id } }">
+          任务 #{{ latestAnalysisTask.id }}
+        </RouterLink>
+        <span>{{ analysisStatusDisplay[latestAnalysisTask.status].label }}</span>
+        <span>创建时间 <time :datetime="latestAnalysisTask.createTime">{{ formatUploadTime(latestAnalysisTask.createTime) }}</time></span>
+      </div>
+    </div>
 
     <div v-if="detailLoading" class="detail-card" role="status">
       <p class="loading-message">正在加载视频详情…</p>
@@ -313,6 +463,14 @@ onBeforeUnmount(() => {
         </dl>
       </section>
     </div>
+    <ElDialog v-model="newAnalysisConfirmOpen" title="确认发起新的分析" width="min(31rem, calc(100% - 2rem))"
+      append-to-body :close-on-click-modal="false">
+      <p>上一次提交的结果仍未确认。继续将发起一次新的提交，可能为该视频创建另一条分析任务。</p>
+      <template #footer>
+        <ElButton @click="newAnalysisConfirmOpen = false">取消</ElButton>
+        <ElButton type="primary" @click="startAnalysis">确认新提交</ElButton>
+      </template>
+    </ElDialog>
   </section>
 </template>
 
@@ -330,9 +488,32 @@ onBeforeUnmount(() => {
   min-width: 0;
 }
 
+.detail-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.6rem;
+}
+
+.detail-actions .el-button {
+  margin-inline-start: 0;
+}
+
+.detail-analysis-error,
+.detail-analysis-review,
 .detail-deletion-notice,
 .detail-problem-status {
   margin-bottom: 0.8rem;
+}
+
+.detail-analysis-review p {
+  margin: 0;
+}
+
+.analysis-task-summary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem 0.9rem;
+  margin-top: 0.35rem;
 }
 
 .detail-header h1 {
