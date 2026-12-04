@@ -57,7 +57,10 @@ public class AnalysisTaskServiceImpl implements AnalysisTaskService {
      * @return 任务id
      */
     @Override
-    @Transactional(rollbackFor = Exception.class)
+    @Transactional(
+            isolation = Isolation.READ_COMMITTED,
+            rollbackFor = Exception.class
+    )
     public Long submitTask(Long mediaId) {
 
         // 校验媒体id

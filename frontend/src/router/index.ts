@@ -30,10 +30,15 @@ export function createAppRouter(auth: ReturnType<typeof useAuthStore>): Router {
           },
           { path: 'videos/:id', name: 'video-detail', component: () => import('@/views/VideoDetailView.vue'), props: true },
           {
+            path: 'analysis/tasks/:taskId',
+            name: 'analysis-task-detail',
+            component: () => import('@/views/AnalysisTaskDetailView.vue'),
+            props: true,
+          },
+          {
             path: 'analysis/history',
             name: 'analysis-history',
-            component: () => import('@/components/WorkspacePlaceholder.vue'),
-            props: { title: '分析历史', description: '任务列表、状态筛选和分析详情将在下一阶段接入。' },
+            component: () => import('@/views/AnalysisHistoryView.vue'),
           },
         ],
       },

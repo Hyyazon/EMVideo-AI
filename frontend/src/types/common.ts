@@ -11,5 +11,5 @@ export interface PageResult<T> {
   records: T[]
 }
 
-// 对应后端 LocalDateTime，响应不包含时区偏移。
+// 对应后端 LocalDateTime，接口按 UTC 语义传输，字符串不带时区偏移。
 export type LocalDateTimeString = string
