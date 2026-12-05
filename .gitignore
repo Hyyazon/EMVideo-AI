@@ -51,3 +51,8 @@ logs/
 # 视频处理临时文件
 uploads/
 temp/
+
+# Local backup files
+*.bak
+*.swp
+*.tmp

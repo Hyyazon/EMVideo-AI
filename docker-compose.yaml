@@ -1,17 +1,29 @@
+name: emvideo-ai
+
 services:
   mysql:
     image: mysql:8.0
     container_name: emvideo-mysql
     restart: unless-stopped
+
     environment:
-      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?required}
       MYSQL_DATABASE: emvideo_ai
       MYSQL_USER: emvideo
-      MYSQL_PASSWORD: ${MYSQL_PASSWORD}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?required}
+
     ports:
       - "127.0.0.1:3306:3306"
+
     volumes:
       - mysql-data:/var/lib/mysql
+
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "--silent"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 30s
 
   minio:
     image: dappros/minio:RELEASE.2025-09-07T16-13-09Z
@@ -19,18 +31,25 @@ services:
     restart: unless-stopped
 
     ports:
-      - "127.0.0.1:9000:9000"
+      - "${MINIO_BIND_IP:-127.0.0.1}:9000:9000"
       - "127.0.0.1:9001:9001"
 
     environment:
-      MINIO_ROOT_USER: ${MINIO_ROOT_USER}
-      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:?required}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?required}
 
     command: server /data --console-address ":9001"
 
     volumes:
       - minio-data:/data
-    
+
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9000/minio/health/ready"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 20s
+
 volumes:
   mysql-data:
   minio-data:

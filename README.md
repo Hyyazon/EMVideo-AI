@@ -18,6 +18,359 @@ EMVideo-AI 是一个基于 AI 的视频分析平台，支持视频上传、语�
 
 > *注：*项目开发过程中使用了 AI 辅助代码编写、问题排查与技术分析。本文主要记录项目功能、架构设计、开发过程中遇到的问题、技术方案的取舍，以及对关键实现机制的理解。
 
+## Docker 部署（Ubuntu）
+
+本项目使用 Docker Compose 部署，包含 Vue3 前端、Nginx、Spring Boot 后端、MySQL 和 MinIO。
+
+采用多阶段 Docker 构建，将前端构建环境与运行环境、后端 Maven 构建环境与 Java 运行环境分离。
+
+### 1. 部署架构
+
+```text
+                    Browser
+                       |
+                    Port 80
+                       |
+                 Nginx + Vue3
+                       |
+                  /api 代理
+                       |
+                 Spring Boot
+                  Port 8080
+                  /       \
+                 /         \
+              MySQL       MinIO
+             3306          9000
+                            |
+                       Object Storage
+```
+
+服务之间通过 Docker Compose 默认网络通信。
+
+| 服务 | 容器名称 | 镜像 | 端口 |
+|---|---|---|---|
+| 前端 | emvideo-web | emvideo-frontend:1.0 | 80 |
+| 后端 | emvideo-backend | emvideo-backend:1.0 | 8080 |
+| MySQL | emvideo-mysql | mysql:8.0 | 3306 |
+| MinIO | emvideo-minio | dappros/minio | 9000、9001 |
+
+### 2. 环境要求
+
+- Ubuntu 22.04 或兼容的 Linux 发行版
+- Docker Engine
+- Docker Compose Plugin
+- Git
+- 可用的 MySQL、MinIO 数据存储空间
+- Node.js 不要求安装在宿主机，前端使用 Docker 构建
+
+### 3. 获取项目
+
+```bash
+git clone https://github.com/Hyyazon/EMVideo-AI.git
+
+cd EMVideo-AI
+```
+
+### 4. 配置环境变量
+
+创建环境变量目录：
+
+```bash
+mkdir -p ~/.config/emvideo
+
+cp .env.example ~/.config/emvideo/.env
+
+chmod 600 ~/.config/emvideo/.env
+```
+
+编辑配置：
+
+```bash
+nano ~/.config/emvideo/.env
+```
+
+需要填写以下变量：
+
+| 变量 | 说明 |
+|---|---|
+| MYSQL_ROOT_PASSWORD | MySQL Root 密码 |
+| MYSQL_PASSWORD | 项目数据库用户密码 |
+| MINIO_ROOT_USER | MinIO 管理账户 |
+| MINIO_ROOT_PASSWORD | MinIO 管理密码 |
+| JWT_SECRET | JWT 签名密钥 |
+| SILICONFLOW_API_KEY | SiliconFlow API Key |
+| MINIO_BIND_IP | MinIO API 绑定的宿主机 IP |
+| EMVIDEO_MINIO_ENDPOINT | 后端生成预签名 URL 使用的 MinIO 地址 |
+| HTTP_PROXY | 可选，镜像构建代理 |
+| HTTPS_PROXY | 可选，镜像构建代理 |
+| NO_PROXY | 可选，代理排除地址 |
+
+JWT 密钥可以使用以下命令生成：
+
+```bash
+openssl rand -base64 32
+```
+
+注意：
+
+1. `.env.example` 只是配置模板，不能直接作为生产配置使用。
+2. 必须填写所有必需变量。
+3. `.env` 中包含密码和 API Key，不得提交到 Git。
+4. MinIO 的 `MINIO_BIND_IP` 应填写服务器可被浏览器访问的网络地址。
+5. `EMVIDEO_MINIO_ENDPOINT` 必须与 MinIO 实际访问地址保持一致。
+
+### 5. 构建 Docker 镜像
+
+项目使用多阶段构建。
+
+后端镜像：
+
+```bash
+sudo docker build \
+  --build-arg MAVEN_PROXY_HOST=192.168.88.1 \
+  --build-arg MAVEN_PROXY_PORT=7890 \
+  --build-arg UBUNTU_MIRROR=https://mirrors.tuna.tsinghua.edu.cn/ubuntu \
+  -t emvideo-backend:1.0 \
+  .
+```
+
+如果不需要 Maven 代理，可以省略 `MAVEN_PROXY_HOST` 和 `MAVEN_PROXY_PORT`。
+
+前端镜像：
+
+使用项目提供的 Compose 配置构建：
+
+```bash
+sudo docker compose \
+  --env-file "$HOME/.config/emvideo/.env" \
+  -f docker-compose.yaml \
+  -f compose.backend.yaml \
+  -f compose.frontend.yaml \
+  build web
+```
+
+前端使用 Node.js 构建 Vue3 项目，最终通过 Nginx 提供静态资源服务。
+
+### 6. 启动服务
+
+为了简化命令，可以定义 Shell 函数：
+
+```bash
+dc() {
+  sudo docker compose \
+    --env-file "$HOME/.config/emvideo/.env" \
+    -f docker-compose.yaml \
+    -f compose.backend.yaml \
+    -f compose.frontend.yaml \
+    "$@"
+}
+```
+
+检查 Compose 配置：
+
+```bash
+dc config --quiet
+```
+
+启动全部服务：
+
+```bash
+dc up -d --wait --wait-timeout 240
+```
+
+查看容器状态：
+
+```bash
+dc ps
+```
+
+四个服务均应达到 `Up (healthy)` 状态。
+
+### 7. 端口与网络说明
+
+| 端口 | 服务 | 暴露范围 |
+|---|---|---|
+| 80 | Nginx | 宿主机对外开放 |
+| 8080 | Spring Boot | 仅宿主机本地 |
+| 3306 | MySQL | 仅宿主机本地 |
+| 9000 | MinIO API | 绑定 MINIO_BIND_IP |
+| 9001 | MinIO Console | 仅宿主机本地 |
+
+业务容器之间使用 Docker 服务名称通信，例如：
+
+- 后端连接 MySQL：`mysql:3306`
+- 后端连接 MinIO：使用 `EMVIDEO_MINIO_ENDPOINT`
+- Nginx 连接后端：`backend:8080`
+
+### 8. MinIO 外部访问与视频播放
+
+MinIO 使用私有对象存储，通过预签名 URL 实现授权访问。
+
+需要注意，后端生成的预签名 URL 会包含 MinIO Endpoint 对应的 Host。
+
+因此，不能简单地将 `http://minio:9000` 作为浏览器最终访问地址，因为 `minio` 是 Docker 内部服务名称，外部浏览器无法解析。
+
+部署时需要保证：
+
+1. MinIO API 绑定到浏览器可以访问的宿主机 IP 或域名。
+2. `EMVIDEO_MINIO_ENDPOINT` 使用相同的可访问地址。
+3. 后端容器能够访问该地址。
+4. 浏览器能够访问预签名 URL。
+
+正式部署到公网时，建议使用 HTTPS 域名，并重新规划 MinIO 外部访问与代理配置。
+
+### 9. 健康检查
+
+项目为主要服务配置了 Docker Healthcheck。
+
+| 服务 | 检查方式 |
+|---|---|
+| MySQL | `mysqladmin ping` |
+| MinIO | `/minio/health/ready` |
+| Spring Boot | `/v3/api-docs` |
+| Nginx | HTTP 首页请求 |
+
+Compose 使用 `depends_on` 和 `service_healthy` 控制启动依赖：
+
+```text
+MySQL ──┐
+        ├── Spring Boot ── Nginx
+MinIO ──┘
+```
+
+注意：健康检查用于判断服务可用性及启动依赖，不等同于完整业务链路检查。
+
+### 10. 数据持久化
+
+MySQL 和 MinIO 使用 Docker Named Volume 保存数据。
+
+| Volume | 用途 |
+|---|---|
+| emvideo-ai_mysql-data | MySQL 数据 |
+| emvideo-ai_minio-data | MinIO 对象数据 |
+
+查看数据卷：
+
+```bash
+sudo docker volume ls
+```
+
+容器重建不会自动删除命名卷。
+
+**注意：**
+
+```bash
+docker compose down
+```
+
+会删除容器和 Compose 网络，但默认保留命名卷。
+
+不要随意执行：
+
+```bash
+docker compose down -v
+```
+
+该命令会删除 Compose 管理的命名卷，可能导致数据库和视频对象数据丢失。
+
+#### 数据备份建议
+
+MySQL：
+
+- 定期执行逻辑备份。
+- 备份文件存放在 Docker 卷以外的位置。
+- 定期检查备份文件完整性。
+
+MinIO：
+
+- 使用 MinIO Client 或其他对象存储备份工具备份 Bucket。
+- 重要数据应保存独立副本。
+- 备份时注意数据一致性，避免在对象持续写入时进行不完整的文件级备份。
+
+恢复前应停止相关写入，并确认备份与当前数据库、对象数据版本匹配。
+
+备份和恢复流程需要在实际部署环境中单独验证，不能仅凭命名卷存在就认为已经具备灾难恢复能力。
+
+### 11. 日常运维命令
+
+查看所有容器：
+
+```bash
+dc ps
+```
+
+查看全部服务日志：
+
+```bash
+dc logs -f
+```
+
+查看后端日志：
+
+```bash
+dc logs -f backend
+```
+
+查看 MySQL 日志：
+
+```bash
+dc logs -f mysql
+```
+
+重启后端：
+
+```bash
+dc restart backend
+```
+
+重新启动全部服务：
+
+```bash
+dc up -d
+```
+
+停止全部服务：
+
+```bash
+dc stop
+```
+
+停止并移除容器：
+
+```bash
+dc down
+```
+
+注意：以上 `dc` 函数只在定义它的当前 Shell 会话中有效。
+
+### 12. 部署说明与限制
+
+当前部署方案主要用于 Ubuntu Linux 环境下的本地实验与学习。
+
+已验证的功能包括：
+
+- 用户注册与登录
+- 视频上传、列表及详情
+- 视频播放与进度拖动
+- 异步分析任务提交与状态更新
+- ASR 语音转录
+- LLM 内容分析
+- 分析历史查询
+- 视频删除
+
+当前部署不代表已经完成生产环境验证。
+
+正式部署前还需要进一步完善：
+
+- HTTPS 与域名配置
+- MinIO 独立业务账户和最小权限
+- 数据备份与恢复演练
+- 大文件及并发压力测试
+- 多实例部署与任务协调
+- 服务器安全加固及监控
+
+
+
 # 核心技术设计与开发复盘
 
 ## 异步任务调度与异常恢复
