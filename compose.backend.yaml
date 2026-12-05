@@ -1,0 +1,38 @@
+services:
+  backend:
+    image: emvideo-backend:1.0
+    container_name: emvideo-backend
+    restart: unless-stopped
+    pull_policy: never
+
+    depends_on:
+      mysql:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+
+    environment:
+      TZ: UTC
+
+      SPRING_DATASOURCE_URL: "jdbc:mysql://mysql:3306/emvideo_ai?serverTimezone=UTC&characterEncoding=UTF-8"
+      SPRING_DATASOURCE_USERNAME: emvideo
+      SPRING_DATASOURCE_PASSWORD: ${MYSQL_PASSWORD:?required}
+
+      EMVIDEO_MINIO_ENDPOINT: ${EMVIDEO_MINIO_ENDPOINT:?required}
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:?required}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?required}
+
+      JWT_SECRET: ${JWT_SECRET:?required}
+      SILICONFLOW_API_KEY: ${SILICONFLOW_API_KEY:?required}
+
+      JAVA_TOOL_OPTIONS: "-Xms256m -Xmx1024m"
+
+    ports:
+      - "127.0.0.1:8080:8080"
+
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "-o", "/dev/null", "http://127.0.0.1:8080/v3/api-docs"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s

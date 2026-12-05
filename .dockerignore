@@ -1,0 +1,14 @@
+.git
+.idea
+.vscode
+target
+frontend
+*.log
+.env
+.env.*
+docker-compose.yaml
+README.md
+
+*.bak
+*.swp
+*.tmp
