@@ -12,7 +12,9 @@ public class MinioConfig {
             MinioProperties properties){
 
         return MinioClient.builder()
+                // 设置MinIO服务的Endpoint
                 .endpoint(properties.getEndpoint())
+                // 设置访问密钥和秘密密钥
                 .credentials(
                         properties.getAccessKey(),
                         properties.getSecretKey()

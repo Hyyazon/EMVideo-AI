@@ -1,22 +1,29 @@
 package com.hyya.emvideoai.scheduler;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.hyya.emvideoai.config.MinioProperties;
 import com.hyya.emvideoai.domain.dto.VideoSummary;
 import com.hyya.emvideoai.domain.pojo.AnalysisTask;
+import com.hyya.emvideoai.domain.pojo.AnalysisTaskStageRecord;
 import com.hyya.emvideoai.domain.pojo.Media;
-import com.hyya.emvideoai.enums.AnalysisTaskStage;
-import com.hyya.emvideoai.enums.ErrorCode;
-import com.hyya.emvideoai.enums.MediaStatus;
+import com.hyya.emvideoai.enums.*;
 import com.hyya.emvideoai.exception.BusinessException;
 import com.hyya.emvideoai.exception.TaskExecutionLostException;
 import com.hyya.emvideoai.mapper.AnalysisTaskMapper;
+import com.hyya.emvideoai.mapper.AnalysisTaskStageMapper;
 import com.hyya.emvideoai.mapper.MediaMapper;
 import com.hyya.emvideoai.service.ASRService;
 import com.hyya.emvideoai.service.LLMService;
 import com.hyya.emvideoai.service.MediaProcessingService;
 import com.hyya.emvideoai.support.AnalysisTaskExecutionRegistry;
 import com.hyya.emvideoai.support.AnalysisTaskTransactionService;
+import io.minio.MinioClient;
+import io.minio.StatObjectArgs;
+import io.minio.StatObjectResponse;
+import io.minio.errors.ErrorResponseException;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
@@ -25,6 +32,10 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.*;
+import java.util.stream.Collectors;
 
 @Slf4j
 @Component
@@ -46,6 +57,12 @@ public class AnalysisTaskWorker {
     private final AnalysisTaskTransactionService analysisTaskTransactionService;
 
     private final AnalysisTaskExecutionRegistry executionRegistry;
+
+    private final AnalysisTaskStageMapper analysisTaskStageMapper;
+
+    private final MinioClient minioClient;
+
+    private final MinioProperties properties;
 
     /**
      * 执行分析任务
@@ -371,5 +388,173 @@ public class AnalysisTaskWorker {
 
         }
     }
+
+    /**
+     * 读取任务对应的三个阶段的记录
+     * @param taskId 任务ID
+     * @return 三个阶段的记录
+     */
+    private List<AnalysisTaskStageRecord> loadStageRecords(Long taskId){
+        List<AnalysisTaskStageRecord> records = analysisTaskStageMapper.selectByTaskId(taskId);
+        // 获取预期阶段的编码
+        Set<Integer> expectedCodes = Arrays.stream(AnalysisTaskStageCode.values())
+                .map(AnalysisTaskStageCode::getCode)
+                .collect(Collectors.toSet());
+        // 获取实际阶段的编码
+        Set<Integer> actualCodes = records.stream()
+                .map(AnalysisTaskStageRecord::getStageCode)
+                .collect(Collectors.toSet());
+        // 判断长度以及是否相等，确保记录完整且无重复
+        if (records.size() == expectedCodes.size() && expectedCodes.equals(actualCodes)) {
+            return records;
+        } else {
+            throw new IllegalStateException("任务阶段记录不完整");
+        }
+    }
+
+    /**
+     * 验证阶段结果
+     * @param task 分析任务
+     * @param stageRecord 阶段记录
+     * @param expectedFingerprint 输入指纹
+     * @return 是否验证通过
+     */
+    private boolean validateStageResult(
+            AnalysisTask task,
+            AnalysisTaskStageRecord stageRecord,
+            String expectedFingerprint
+    ) {
+        if (expectedFingerprint == null || expectedFingerprint.isBlank()) {
+            throw new IllegalArgumentException("当前输入指纹不能为空");
+        }
+        // 判断输入和处理配置是否一致
+        if(!Objects.equals(
+                stageRecord.getStatus(),
+                AnalysisTaskStageStatus.SUCCESS.getCode()
+        )
+        || stageRecord.getInputFingerprint() == null
+        || !stageRecord.getInputFingerprint().equals(expectedFingerprint)){
+            return false;
+        }
+
+        return switch (stageRecord.getStageCode()) {
+            case 1, 2 -> validateMinioObject(stageRecord);
+            case 3 -> validateLlmResult(task.getResultJson());
+            default -> throw new IllegalStateException("未知的任务阶段");
+        };
+    }
+
+    /**
+     * 验证Minio对象
+     * @param stageRecord 分析任务阶段记录
+     * @return 是否验证通过
+     */
+    private boolean validateMinioObject(
+            AnalysisTaskStageRecord stageRecord
+    ){
+        if (stageRecord.getOutputObjectKey() == null
+                || stageRecord.getOutputObjectKey().isBlank()
+                || stageRecord.getOutputSize() == null
+                || stageRecord.getOutputSha256() == null
+                || stageRecord.getOutputSha256().isBlank()) {
+            return false;
+        }
+        try {
+            StatObjectResponse statObjectResponse = minioClient.statObject(
+                    StatObjectArgs.builder()
+                            .bucket(properties.getBucket())
+                            .object(stageRecord.getOutputObjectKey())
+                            .build()
+            );
+            if(statObjectResponse.size() != stageRecord.getOutputSize()){
+                return false;
+            }
+            Map<String, String> metadata = statObjectResponse.userMetadata();
+            String objectSha256 = metadata == null
+                    ? null
+                    : metadata.get("sha256");
+            if (!Objects.equals(objectSha256, stageRecord.getOutputSha256())) {
+                return false;
+            }
+        }catch (ErrorResponseException e){
+            String errorCode = e.errorResponse().code();
+
+            if ("NoSuchKey".equals(errorCode)) {
+                // 记录对象不存在的日志
+                log.error("Minio对象不存在，objectKey={}", stageRecord.getOutputObjectKey());
+                return false;
+            }
+
+            // 其他 MinIO 服务端错误
+            log.error("Minio服务端错误，objectKey={}", stageRecord.getOutputObjectKey(), e);
+            throw new BusinessException(ErrorCode.STORAGE_ERROR);
+        }
+        catch (Exception e) {
+            log.error("Minio对象验证失败，objectKey={}", stageRecord.getOutputObjectKey(), e);
+            throw new BusinessException(ErrorCode.STORAGE_ERROR);
+        }
+
+        return true;
+    }
+
+    /**
+     * 验证LLM结果
+     * @param resultJson LLM结果JSON字符串
+     * @return 是否验证通过
+     */
+    private boolean validateLlmResult(String resultJson){
+        if(resultJson == null || resultJson.isBlank()){
+            log.error("LLM结果为空");
+            return false;
+        }
+        try {
+            VideoSummary summary = objectMapper
+                    .readerFor(VideoSummary.class)
+                    .with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
+                    .readValue(resultJson);
+
+            return VideoSummary.isValid(summary);
+        } catch (JsonProcessingException e) {
+            log.error("LLM结果解析失败", e);
+            return false;
+        }
+    }
+
+    /**
+     * 生成输入指纹
+     * @param inputParameters 输入参数
+     * @return 输入指纹
+     */
+    private String generateInputFingerprint(
+            Map<String, String> inputParameters
+    ){
+        //检查输入 Map 是否为 null、为空，或者包含 null 的键和值
+        if(inputParameters == null || inputParameters.isEmpty()){
+            throw new IllegalArgumentException("输入指纹参数不能为空");
+        }
+        for (Map.Entry<String, String> entry : inputParameters.entrySet()) {
+            if (entry.getKey() == null || entry.getValue() == null) {
+                throw new IllegalArgumentException("输入指纹参数不能包含null");
+            }
+        }
+
+        Map<String, String> sortedParameters =
+                new TreeMap<>(inputParameters);
+
+        try {
+            byte[] bytes = objectMapper.writeValueAsBytes(sortedParameters);
+            MessageDigest digest = MessageDigest.getInstance("SHA-256");
+
+            byte[] hash = digest.digest(bytes);
+
+            return HexFormat.of().formatHex(hash);
+
+        } catch (JsonProcessingException | NoSuchAlgorithmException e) {
+            log.error("生成输入指纹失败", e);
+            throw new BusinessException(ErrorCode.INTERNAL_SERVER_ERROR);
+        }
+    }
+
+
 
 }
