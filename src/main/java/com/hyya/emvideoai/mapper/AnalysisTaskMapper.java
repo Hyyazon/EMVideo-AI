@@ -112,6 +112,50 @@ public interface AnalysisTaskMapper extends BaseMapper<AnalysisTask> {
     );
 
     /**
+     * 标记任务为成功（LLM重用）
+     * @param taskId 任务ID
+     * @param executionVersion 执行版本
+     * @param expectedStageVersion 阶段版本
+     * @param expectedAttemptId 尝试ID
+     * @param inputFingerprint 输入指纹
+     * @param resultJson 结果JSON
+     * @return 受影响行数
+     */
+    @Update("""
+        UPDATE analysis_task t
+        SET
+            t.status = 2,
+            t.stage = 4,
+            t.finish_time = NOW(),
+            t.result_json = #{resultJson},
+            t.error_code = NULL,
+            t.error_message = NULL
+        WHERE t.id = #{taskId}
+          AND t.status = 1
+          AND t.execution_version = #{executionVersion}
+          AND EXISTS (
+              SELECT 1
+              FROM analysis_task_stage s
+              WHERE s.task_id = t.id
+                AND s.stage_code = #{stageCode}
+                AND s.status = 2
+                AND s.execution_version = #{expectedStageVersion}
+                AND s.execution_version < #{executionVersion}
+                AND s.attempt_id = #{expectedAttemptId}
+                AND s.input_fingerprint = #{inputFingerprint}
+          )
+    """)
+    int markSucceededByLlmReuse(
+            @Param("taskId") Long taskId,
+            @Param("executionVersion") Integer executionVersion,
+            @Param("expectedStageVersion") Integer expectedStageVersion,
+            @Param("expectedAttemptId") String expectedAttemptId,
+            @Param("inputFingerprint") String inputFingerprint,
+            @Param("stageCode") int stageCode,
+            @Param("resultJson") String resultJson
+    );
+
+    /**
      * 标记任务为失败
      * @param taskId 任务ID
      * @param executionVersion 执行版本

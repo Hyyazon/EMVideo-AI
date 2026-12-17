@@ -13,15 +13,14 @@ import com.hyya.emvideoai.domain.dto.AnalysisTaskDetailDTO;
 import com.hyya.emvideoai.domain.dto.AnalysisTaskPageQueryDTO;
 import com.hyya.emvideoai.domain.dto.VideoSummary;
 import com.hyya.emvideoai.domain.pojo.AnalysisTask;
+import com.hyya.emvideoai.domain.pojo.AnalysisTaskStageRecord;
 import com.hyya.emvideoai.domain.pojo.Media;
 import com.hyya.emvideoai.domain.vo.AnalysisTaskListVO;
 import com.hyya.emvideoai.domain.vo.AnalysisTaskVO;
-import com.hyya.emvideoai.enums.AnalysisTaskStage;
-import com.hyya.emvideoai.enums.AnalysisTaskStatus;
-import com.hyya.emvideoai.enums.ErrorCode;
-import com.hyya.emvideoai.enums.MediaStatus;
+import com.hyya.emvideoai.enums.*;
 import com.hyya.emvideoai.exception.BusinessException;
 import com.hyya.emvideoai.mapper.AnalysisTaskMapper;
+import com.hyya.emvideoai.mapper.AnalysisTaskStageMapper;
 import com.hyya.emvideoai.mapper.MediaMapper;
 import com.hyya.emvideoai.service.AnalysisTaskService;
 import com.hyya.emvideoai.utils.SecurityUtils;
@@ -50,6 +49,8 @@ public class AnalysisTaskServiceImpl implements AnalysisTaskService {
     private final ObjectMapper objectMapper;
 
     private final static int maxRetryCount = 2;
+
+    private final AnalysisTaskStageMapper analysisTaskStageMapper;
 
     /**
      * 提交任务
@@ -109,9 +110,57 @@ public class AnalysisTaskServiceImpl implements AnalysisTaskService {
             throw new BusinessException(ErrorCode.INTERNAL_SERVER_ERROR);
         }
 
+        initializeStages(analysisTask);
+
         // 返回任务id
         return analysisTask.getId();
 
+    }
+
+    /**
+     * 初始化任务执行阶段表
+     * @param analysisTask 任务
+     */
+    private void initializeStages(AnalysisTask analysisTask){
+        Long taskId = analysisTask.getId();
+
+        for(AnalysisTaskStageCode stageCode : AnalysisTaskStageCode.values()){
+            AnalysisTaskStageRecord stage = new AnalysisTaskStageRecord();
+
+            // 关联主任务
+            stage.setTaskId(taskId);
+
+            // 阶段编号
+            stage.setStageCode(stageCode.getCode());
+
+            // 初始状态
+            stage.setStatus(
+                    AnalysisTaskStageStatus.PENDING.getCode()
+            );
+
+            // 初始执行次数
+            stage.setAttemptCount(0);
+
+            // 与主任务保持相同的初始执行版本
+            stage.setExecutionVersion(
+                    analysisTask.getExecutionVersion()
+            );
+
+            // 插入阶段记录
+            if (analysisTaskStageMapper.insert(stage) != 1) {
+
+                log.error(
+                        "初始化任务阶段失败，taskId={}, stageCode={}",
+                        taskId,
+                        stageCode
+                );
+
+                throw new BusinessException(
+                        ErrorCode.INTERNAL_SERVER_ERROR
+                );
+            }
+
+        }
     }
 
     /**

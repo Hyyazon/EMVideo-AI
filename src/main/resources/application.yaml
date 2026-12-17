@@ -66,3 +66,6 @@ ai:
 app:
   scheduling:
     enabled: true
+
+media:
+  ffmpeg-version: "8.1.2"
