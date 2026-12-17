@@ -84,8 +84,8 @@ public interface AnalysisTaskStageMapper
             s.output_object_key = #{outputObjectKey},
             s.output_sha256 = #{outputSha256},
             s.output_size = #{outputSize},
-            s.input_fingerprint = #{inputFingerprint},
-        where task_id = #{taskId}
+            s.input_fingerprint = #{inputFingerprint}
+        where s.task_id = #{taskId}
             and s.status = 1
             and s.stage_code = #{stageCode}
             and s.execution_version = #{executionVersion}
@@ -170,7 +170,7 @@ public interface AnalysisTaskStageMapper
             and s.execution_version = #{expectedStageVersion}
             and s.attempt_id = #{expectedAttemptId}
             and t.status = 1
-            and t.execution_version = #{expectedStageVersion}
+            and t.execution_version = #{executionVersion}
     """)
     int invalidateStage(
             @Param("taskId") Long taskId,

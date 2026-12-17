@@ -5,6 +5,8 @@ import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.hyya.emvideoai.config.MinioProperties;
+import com.hyya.emvideoai.config.SiliconFlowProperties;
+import com.hyya.emvideoai.domain.dto.StorageObjectInfo;
 import com.hyya.emvideoai.domain.dto.VideoSummary;
 import com.hyya.emvideoai.domain.pojo.AnalysisTask;
 import com.hyya.emvideoai.domain.pojo.AnalysisTaskStageRecord;
@@ -18,6 +20,7 @@ import com.hyya.emvideoai.mapper.MediaMapper;
 import com.hyya.emvideoai.service.ASRService;
 import com.hyya.emvideoai.service.LLMService;
 import com.hyya.emvideoai.service.MediaProcessingService;
+import com.hyya.emvideoai.service.ObjectStorageService;
 import com.hyya.emvideoai.support.AnalysisTaskExecutionRegistry;
 import com.hyya.emvideoai.support.AnalysisTaskTransactionService;
 import io.minio.MinioClient;
@@ -26,21 +29,30 @@ import io.minio.StatObjectResponse;
 import io.minio.errors.ErrorResponseException;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.apache.commons.io.IOUtils;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import java.io.IOException;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.*;
+import java.util.function.Function;
 import java.util.stream.Collectors;
 
 @Slf4j
 @Component
 @RequiredArgsConstructor
 public class AnalysisTaskWorker {
+
+    @Value("${media.ffmpeg-version}")
+    private String ffmpegVersion;
 
     private final AnalysisTaskMapper analysisTaskMapper;
 
@@ -58,11 +70,15 @@ public class AnalysisTaskWorker {
 
     private final AnalysisTaskExecutionRegistry executionRegistry;
 
+    private final ObjectStorageService objectStorageService;
+
     private final AnalysisTaskStageMapper analysisTaskStageMapper;
 
     private final MinioClient minioClient;
 
     private final MinioProperties properties;
+
+    private final SiliconFlowProperties siliconFlowProperties;
 
     /**
      * 执行分析任务
@@ -93,77 +109,101 @@ public class AnalysisTaskWorker {
 
     }
 
+    /**
+     * 新执行分析任务
+     * @param taskId 任务ID
+     */
     private void doExecuteTask(Long taskId) {
 
+        // 1. 抢占任务
         AnalysisTask task;
+
         try {
-
             task = analysisTaskTransactionService.claimAndLoad(taskId);
-
-        } catch (Exception  e) {
-
-            log.warn("任务抢占阶段发生异常，taskId={}", taskId);
+        } catch (Exception e) {
+            log.warn("任务抢占阶段发生异常，taskId={}", taskId, e);
             return;
-
         }
 
         if (task == null) {
             return;
         }
 
-        // 3. 记录本轮执行版本
-        int executionVersion = task.getExecutionVersion();
+        Integer executionVersion = task.getExecutionVersion();
 
-        log.info("开始执行任务，taskId={}, mediaId={}, executionVersion={}",
-                taskId, task.getMediaId(), executionVersion);
+        log.info("开始执行任务，taskId={}, executionVersion={}",
+                taskId, executionVersion);
 
         try {
 
-            // 获取媒体资源并校验媒体资源
+            // 2. 获取媒体资源
             Media media = getAvailableMedia(task);
 
-            // 尝试获取残留文字提取资源
-            String transcript = task.getTranscript();
+            // 3. 加载三个阶段记录
+            List<AnalysisTaskStageRecord> analysisTaskStageRecords = loadStageRecords(taskId);
+            Map<Integer, AnalysisTaskStageRecord> stageMap =
+                    analysisTaskStageRecords.stream()
+                            .collect(Collectors.toMap(
+                                    AnalysisTaskStageRecord::getStageCode,
+                                    Function.identity()
+                            ));
 
-            if (transcript == null || transcript.isBlank()) {
+            // 4. 执行音频提取阶段
+            updateStage(taskId, executionVersion, AnalysisTaskStage.AUDIO_EXTRACTION);
+             StorageObjectInfo audioInfo = executeAudioExtractionStage(
+                     task,
+                     media,
+                     executionVersion,
+                     stageMap.get(AnalysisTaskStageCode.AUDIO_EXTRACTION.getCode())
+             );
 
-                // 提取音频并识别
-                transcript = doTranscribe(media, taskId, executionVersion);
+            // 5. 执行 ASR 阶段
+            updateStage(taskId, executionVersion, AnalysisTaskStage.TRANSCRIBING);
+            StorageObjectInfo transcriptInfo = executeAsrStage(
+                    task,
+                    audioInfo,
+                    executionVersion,
+                    stageMap.get(AnalysisTaskStageCode.ASR.getCode())
+            );
 
-                // 保存转录结果并更新任务状态
-                saveTranscript(taskId, executionVersion, transcript);
+            // 6. 执行 LLM 阶段
+            updateStage(taskId, executionVersion, AnalysisTaskStage.SUMMARIZING);
+            executeLlmStage(
+                    task,
+                    transcriptInfo,
+                    executionVersion,
+                    stageMap.get(AnalysisTaskStageCode.LLM_ANALYSIS.getCode())
+            );
 
-            } else {
-                // 跳过转录，直接进入总结阶段
-                updateStage(taskId, executionVersion, AnalysisTaskStage.SUMMARIZING);
-            }
+            // 7. 记录任务完成日志
+            log.info("任务执行完成，taskId={}, executionVersion={}",
+                    taskId, executionVersion);
+            // 注意：这里不再调用 markSucceeded()
 
-            // LLM 内容总结
-            VideoSummary summary = llmService.summarize(transcript);
+        } catch (TaskExecutionLostException e) {
 
-            // 保存结果，标记 SUCCEEDED
-            markSucceeded(taskId, executionVersion, summary);
-
-        } catch (TaskExecutionLostException e){
-
+            // 失去执行权，不再更新任务状态
             log.warn("当前线程已失去任务执行资格，taskId={}", taskId);
 
         } catch (BusinessException e) {
 
-            log.warn("任务业务执行失败，taskId={}, executionVersion={}, errorCode={}",
+            // 处理业务异常
+            log.warn("处理业务异常，taskId={}, executionVersion={}, errorCode={}",
                     taskId, executionVersion, e.getErrorCode());
-            // 保存业务错误码和原因，标记 FAILED
             safeMarkFailed(taskId, executionVersion, e.getErrorCode());
 
         } catch (Exception e) {
 
-            // 记录系统异常日志
-            log.error("系统异常，taskId={}", taskId, e);
-            // 保存通用错误码和原因，标记 FAILED
-            safeMarkFailed(taskId, executionVersion, ErrorCode.INTERNAL_SERVER_ERROR);
+            // 处理系统异常
+            log.error("处理系统异常，taskId={}, executionVersion={}",
+                    taskId, executionVersion, e);
+            safeMarkFailed(
+                    taskId,
+                    executionVersion,
+                    ErrorCode.INTERNAL_SERVER_ERROR
+            );
 
         }
-
     }
 
     /**
@@ -194,49 +234,6 @@ public class AnalysisTaskWorker {
         return media;
     }
 
-    /**
-     * 对媒体进行转录
-     * @param media 媒体资源
-     * @return 转录结果
-     */
-    private String doTranscribe(Media media,
-                                Long taskId,
-                                Integer executionVersion) {
-
-        Path audioPath = null;
-        try {
-            // 创建临时 WAV 文件
-            audioPath = Files.createTempFile("audio-", ".wav");
-
-            // 更新任务执行阶段为 AUDIO_EXTRACTION
-            updateStage(taskId, executionVersion, AnalysisTaskStage.AUDIO_EXTRACTION);
-
-            // 调用 MediaProcessingService
-            mediaProcessingService.prepareAudio(media.getObjectKey(), audioPath);
-
-            // 更新任务执行阶段为 TRANSCRIBING
-            updateStage(taskId, executionVersion, AnalysisTaskStage.TRANSCRIBING);
-
-            // 调用 ASRService
-            return asrService.transcribe(audioPath);
-
-        } catch (IOException e) {
-
-            log.error("创建临时音频文件失败，mediaId={}", media.getId(), e);
-            throw new BusinessException(ErrorCode.INTERNAL_SERVER_ERROR);
-
-        } finally {
-            if (audioPath != null) {
-                try {
-                    log.info("删除临时文件，path={}", audioPath);
-                    Files.deleteIfExists(audioPath);
-                } catch (Exception e) {
-                    log.warn("删除临时文件失败，path={}", audioPath, e);
-                }
-            }
-        }
-
-    }
 
     /**
      * 更新任务执行阶段
@@ -263,76 +260,6 @@ public class AnalysisTaskWorker {
         log.info("更新任务执行阶段成功，taskId={}, executionVersion={}, stage={}", taskId, executionVersion, stage);
     }
 
-    /**
-     * 保存转录结果
-     * @param taskId 任务ID
-     * @param executionVersion 执行版本
-     * @param transcript 转录结果
-     */
-    private void saveTranscript(
-            Long taskId,
-            Integer executionVersion,
-            String transcript) {
-
-        // 1. 校验 transcript 是否有效
-        if (transcript == null || transcript.isBlank()) {
-            log.warn("转录结果无效，taskId={}, executionVersion={}", taskId, executionVersion);
-            throw new BusinessException(ErrorCode.NO_VALID_TRANSCRIPT);
-        }
-
-        // 2. 调用 Mapper 保存 transcript
-        int affectRows = analysisTaskMapper.saveTranscript(taskId, executionVersion, transcript);
-
-        // 3. 判断是否仍拥有执行资格
-        if (affectRows == 0) {
-            log.warn("保存转录结果失败，taskId={}, executionVersion={}", taskId, executionVersion);
-            throw new TaskExecutionLostException("当前线程已失去任务执行资格");
-        }
-
-        // 4. 记录日志
-        log.info(
-                "保存转录结果成功，taskId={}, executionVersion={}, transcriptLength={}",
-                taskId, executionVersion, transcript.length()
-        );
-
-    }
-
-    /**
-     * 标记任务成功
-     * @param taskId 任务ID
-     * @param executionVersion 执行版本
-     * @param summary 内容总结
-     */
-    private void markSucceeded(
-            Long taskId,
-            Integer executionVersion,
-            VideoSummary summary) {
-
-
-        // 1. 将 summary 序列化为 JSON
-        String summaryJson = null;
-        try {
-
-            summaryJson = objectMapper.writeValueAsString(summary);
-
-        } catch (Exception e) {
-            log.error("序列化 summary 失败，summary={}", summary, e);
-            throw new BusinessException(ErrorCode.INTERNAL_SERVER_ERROR);
-        }
-
-        // 2. 调用 Mapper 更新任务
-        int affectRows = analysisTaskMapper.markSucceeded(taskId, executionVersion, summaryJson);
-
-        // 3. 判断受影响行数
-        if (affectRows == 0) {
-            log.warn("标记任务成功失败，taskId={}, executionVersion={}", taskId, executionVersion);
-            throw new TaskExecutionLostException("当前线程已失去任务执行资格");
-        }
-
-        // 4. 记录任务成功日志
-        log.info("标记任务成功，taskId={}, executionVersion={}", taskId, executionVersion);
-
-    }
 
     /**
      * 标记任务失败
@@ -384,6 +311,52 @@ public class AnalysisTaskWorker {
             log.error(
                     "任务失败状态持久化异常，taskId={}, executionVersion={}, originalErrorCode={}",
                     taskId, executionVersion, errorCode.getCode(), e
+            );
+
+        }
+    }
+
+    /**
+     * 安全标记阶段执行失败
+     * @param taskId 任务ID
+     * @param executionVersion 执行版本
+     * @param stageCode 阶段编码
+     * @param attemptId 尝试ID
+     * @param errorCode 错误码
+     */
+    private void safeFailStageExecution(
+            Long taskId,
+            Integer executionVersion,
+            AnalysisTaskStageCode stageCode,
+            String attemptId,
+            ErrorCode errorCode
+    ) {
+
+        try {
+
+            analysisTaskTransactionService.failStageExecution(
+                    taskId,
+                    executionVersion,
+                    stageCode,
+                    attemptId,
+                    errorCode.getCode(),
+                    errorCode.getMessage()
+            );
+
+        } catch (TaskExecutionLostException e) {
+
+            throw e;
+
+        }  catch (Exception e) {
+
+            log.error(
+                    "阶段失败状态持久化异常，taskId={}, executionVersion={}, stageCode={}, attemptId={}, originalErrorCode={}",
+                    taskId,
+                    executionVersion,
+                    stageCode,
+                    attemptId,
+                    errorCode.getCode(),
+                    e
             );
 
         }
@@ -452,9 +425,11 @@ public class AnalysisTaskWorker {
     private boolean validateMinioObject(
             AnalysisTaskStageRecord stageRecord
     ){
-        if (stageRecord.getOutputObjectKey() == null
+        if (stageRecord == null
+                || stageRecord.getOutputObjectKey() == null
                 || stageRecord.getOutputObjectKey().isBlank()
                 || stageRecord.getOutputSize() == null
+                || stageRecord.getOutputSize() <= 0
                 || stageRecord.getOutputSha256() == null
                 || stageRecord.getOutputSha256().isBlank()) {
             return false;
@@ -481,7 +456,7 @@ public class AnalysisTaskWorker {
 
             if ("NoSuchKey".equals(errorCode)) {
                 // 记录对象不存在的日志
-                log.error("Minio对象不存在，objectKey={}", stageRecord.getOutputObjectKey());
+                log.warn("Minio对象不存在，objectKey={}", stageRecord.getOutputObjectKey());
                 return false;
             }
 
@@ -555,6 +530,664 @@ public class AnalysisTaskWorker {
         }
     }
 
+    /**
+     * 执行音频提取阶段
+     * @param task 分析任务
+     * @param media 媒体文件
+     * @param executionVersion 执行版本
+     * @param stageRecord 阶段记录
+     * @return 存储对象信息
+     */
+    private StorageObjectInfo executeAudioExtractionStage(
+            AnalysisTask task,
+            Media media,
+            Integer executionVersion,
+            AnalysisTaskStageRecord stageRecord
+    ){
 
+        // 参数校验
+        if (task == null || media == null || stageRecord == null
+                || executionVersion == null) {
+            throw new IllegalArgumentException("参数不合法");
+        }
+
+        if (!Objects.equals(
+                task.getExecutionVersion(),
+                executionVersion
+        )) {
+            throw new TaskExecutionLostException(
+                    "任务执行版本不匹配，taskId=" + task.getId()
+            );
+        }
+
+        if (!Objects.equals(
+                task.getId(),
+                stageRecord.getTaskId()
+        )) {
+            throw new IllegalArgumentException("阶段记录所属任务不匹配");
+        }
+
+        if (!Objects.equals(
+                stageRecord.getStageCode(),
+                AnalysisTaskStageCode.AUDIO_EXTRACTION.getCode()
+        )) {
+            throw new IllegalArgumentException("阶段类型不匹配");
+        }
+
+        if (media.getFileHash() == null || media.getFileHash().isBlank()
+                || media.getObjectKey() == null || media.getObjectKey().isBlank()) {
+            throw new BusinessException(ErrorCode.INVALID_REQUEST);
+        }
+
+        // 1. 根据 media.getFileHash() 和 FFmpeg 配置生成输入指纹。
+        String inputFingerprint = generateInputFingerprint(Map.of(
+                "sourceSha256", media.getFileHash(),
+                "ffmpegVersion", ffmpegVersion,
+                "pipelineVersion", "audio-extraction-v1",
+                "sampleRate", "16000",
+                "channels", "1",
+                "codec", "pcm_s16le",
+                "format", "wav"
+        ));
+        // 2. 验证历史阶段结果是否可以复用。
+        boolean canReuse = validateStageResult(
+                task,
+                stageRecord,
+                inputFingerprint
+        );
+
+        // 3. 如果可以复用，直接返回已有的 StorageObjectInfo。
+        if (canReuse) {
+            return new StorageObjectInfo(
+                    stageRecord.getOutputObjectKey(),
+                    stageRecord.getOutputSha256(),
+                    stageRecord.getOutputSize()
+            );
+        }
+
+        if (Objects.equals(
+                stageRecord.getStatus(),
+                AnalysisTaskStageStatus.SUCCESS.getCode()
+        )) {
+            // 只有旧版本的 SUCCESS 才允许失效
+            Integer stageVersion = stageRecord.getExecutionVersion();
+
+            if (stageVersion == null || stageVersion > executionVersion) {
+                throw new BusinessException(ErrorCode.INTERNAL_SERVER_ERROR);
+            }
+
+            if (stageVersion.equals(executionVersion)) {
+                throw new BusinessException(ErrorCode.INTERNAL_SERVER_ERROR);
+            }
+
+            // 调用 invalidateStage()
+            // 4. 如果不能复用，先处理历史成功结果的失效问题。
+            int invalidateStageAffectRows = analysisTaskStageMapper.invalidateStage(
+                    task.getId(),
+                    stageRecord.getStageCode(),
+                    executionVersion,
+                    stageRecord.getExecutionVersion(),
+                    stageRecord.getAttemptId()
+            );
+            // affectedRows 必须等于 1
+            if(invalidateStageAffectRows != 1){
+                throw new TaskExecutionLostException(
+                        "阶段失效失败，任务执行权可能已丢失，taskId=" + task.getId()
+                );
+            }
+        }
+
+        // 5. 生成新的 attemptId，调用 claimStage() 获取执行权。
+        String attemptId = UUID.randomUUID().toString();
+        int claimStageAffectRows = analysisTaskStageMapper.claimStage(
+                task.getId(),
+                stageRecord.getStageCode(),
+                executionVersion,
+                attemptId
+        );
+        if (claimStageAffectRows != 1) {
+            throw new TaskExecutionLostException(
+                    "任务执行丢失，taskId=" + task.getId()
+            );
+        }
+
+        // 6. 创建临时 WAV 文件，调用 mediaProcessingService.prepareAudio()。
+        Path tempFile = null;
+        try {
+            tempFile = Files.createTempFile("audio-", ".wav");
+            mediaProcessingService.prepareAudio(
+                    media.getObjectKey(),
+                    tempFile
+            );
+            String objectKey = String.format(
+                    "analysis/%d/audio/%d/%s.wav",
+                    task.getId(),
+                    executionVersion,
+                    attemptId
+            );
+            // 7. 使用 uploadWithChecksum() 上传 MinIO。
+            StorageObjectInfo storageObjectInfo = objectStorageService.uploadWithChecksum(
+                    objectKey,
+                    tempFile,
+                    "audio/wav"
+            );
+            // 8. 调用事务服务提交阶段成功。
+            analysisTaskTransactionService.completeAudioExtractionStage(
+                    task.getId(),
+                    executionVersion,
+                    attemptId,
+                    inputFingerprint,
+                    storageObjectInfo
+            );
+            return storageObjectInfo;
+
+        }catch (TaskExecutionLostException e) {
+
+            // 当前线程已经失去执行资格
+            log.warn(
+                    "音频提取阶段执行权丢失，taskId={}, executionVersion={}, attemptId={}",
+                    task.getId(), executionVersion, attemptId
+            );
+
+            throw e;
+
+        } catch (BusinessException e) {
+
+            // 业务异常：使用原有错误码和错误信息
+            ErrorCode errorCode = e.getErrorCode();
+
+            log.warn(
+                    "音频提取阶段业务执行失败，taskId={}, errorCode={}",
+                    task.getId(), errorCode.getCode()
+            );
+
+            safeFailStageExecution(
+                    task.getId(),
+                    executionVersion,
+                    AnalysisTaskStageCode.AUDIO_EXTRACTION,
+                    attemptId,
+                    errorCode
+            );
+
+            throw e;
+
+        }catch (Exception e) {
+
+            // 系统异常：记录完整异常堆栈
+            log.error(
+                    "音频提取阶段发生系统异常，taskId={}, executionVersion={}, attemptId={}",
+                    task.getId(), executionVersion, attemptId, e
+            );
+
+            ErrorCode errorCode = ErrorCode.INTERNAL_SERVER_ERROR;
+
+            safeFailStageExecution(
+                    task.getId(),
+                    executionVersion,
+                    AnalysisTaskStageCode.AUDIO_EXTRACTION,
+                    attemptId,
+                    errorCode
+            );
+
+            throw new RuntimeException("音频提取阶段执行失败", e);
+
+        } finally {
+            // 9. 清理临时文件。
+            if (tempFile != null) {
+                try {
+                    Files.deleteIfExists(tempFile);
+                } catch (IOException e) {
+                    log.warn("临时音频文件清理失败", e);
+                }
+            }
+        }
+
+    }
+
+    /**
+     * 执行 ASR 阶段
+     * @param task 分析任务
+     * @param audioInfo 音频信息
+     * @param executionVersion 执行版本
+     * @param stageRecord 阶段记录
+     * @return 存储对象信息
+     */
+    private StorageObjectInfo executeAsrStage(
+            AnalysisTask task,
+            StorageObjectInfo audioInfo,
+            Integer executionVersion,
+            AnalysisTaskStageRecord stageRecord
+    ){
+
+        // 参数校验
+        if (task == null || audioInfo == null || stageRecord == null
+                || executionVersion == null) {
+            throw new IllegalArgumentException("参数不合法");
+        }
+
+        if (!Objects.equals(
+                task.getExecutionVersion(),
+                executionVersion
+        )) {
+            throw new TaskExecutionLostException(
+                    "任务执行版本不匹配，taskId=" + task.getId()
+            );
+        }
+
+        if (!Objects.equals(
+                task.getId(),
+                stageRecord.getTaskId()
+        )) {
+            throw new IllegalArgumentException("阶段记录所属任务不匹配");
+        }
+
+        if (!Objects.equals(
+                stageRecord.getStageCode(),
+                AnalysisTaskStageCode.ASR.getCode()
+        )) {
+            throw new IllegalArgumentException("阶段类型不匹配");
+        }
+
+        if (audioInfo.sha256() == null || audioInfo.sha256().isBlank()
+                || audioInfo.objectKey() == null || audioInfo.objectKey().isBlank()) {
+            throw new BusinessException(ErrorCode.INVALID_REQUEST);
+        }
+
+        // 生成ASR指纹
+        String inputFingerprint = generateInputFingerprint(Map.of(
+                "sourceSha256", audioInfo.sha256(),
+                "provider", "siliconFlow",
+                "baseUrl", siliconFlowProperties.getBaseUrl(),
+                "asrModel", siliconFlowProperties.getAsrModel(),
+                "pipelineVersion", "asr-v1"
+        ));
+
+        // 检查历史结果能否复用
+        boolean canReuse = validateStageResult(
+                task,
+                stageRecord,
+                inputFingerprint
+        );
+
+        if (canReuse) {
+            return new StorageObjectInfo(
+                    stageRecord.getOutputObjectKey(),
+                    stageRecord.getOutputSha256(),
+                    stageRecord.getOutputSize()
+            );
+        }
+
+        if (Objects.equals(
+                stageRecord.getStatus(),
+                AnalysisTaskStageStatus.SUCCESS.getCode()
+        )) {
+            // 只有旧版本的 SUCCESS 才允许失效
+            Integer stageVersion = stageRecord.getExecutionVersion();
+            if (stageVersion == null) {
+                throw new BusinessException(ErrorCode.INTERNAL_SERVER_ERROR);
+            }
+            if (stageVersion.equals(executionVersion)) {
+                // 当前执行版本已经成功，但结果不可复用
+                throw new BusinessException(ErrorCode.INTERNAL_SERVER_ERROR);
+            }
+
+            if (stageVersion > executionVersion) {
+                // 阶段记录版本竟然比当前任务版本还大
+                // 属于数据状态异常
+                throw new BusinessException(ErrorCode.INTERNAL_SERVER_ERROR);
+            }
+
+            // 调用 invalidateStage()
+            // 4. 如果不能复用，先处理历史成功结果的失效问题。
+            int invalidateStageAffectRows = analysisTaskStageMapper.invalidateStage(
+                    task.getId(),
+                    stageRecord.getStageCode(),
+                    executionVersion,
+                    stageRecord.getExecutionVersion(),
+                    stageRecord.getAttemptId()
+            );
+            // affectedRows 必须等于 1
+            if(invalidateStageAffectRows != 1){
+                throw new TaskExecutionLostException(
+                        "阶段失效失败，任务执行权可能已丢失，taskId=" + task.getId()
+                );
+            }
+        }
+
+        // 获取ASR阶段执行权
+        String attemptId = UUID.randomUUID().toString();
+        int claimStageAffectRows = analysisTaskStageMapper.claimStage(
+                task.getId(),
+                stageRecord.getStageCode(),
+                executionVersion,
+                attemptId
+        );
+
+        if (claimStageAffectRows != 1) {
+            throw new TaskExecutionLostException(
+                    "任务执行丢失，taskId=" + task.getId()
+            );
+        }
+
+        Path tempFile = null;
+        Path tempTxt = null;
+        // 下载WAV文件
+        try(InputStream audioStream = objectStorageService.download(audioInfo.objectKey())) {
+
+            tempFile = Files.createTempFile("asr-", ".wav");
+            Files.copy(audioStream, tempFile, StandardCopyOption.REPLACE_EXISTING);
+            String transcript = asrService.transcribe(tempFile);
+
+            // 保存转录结果
+            if(transcript == null || transcript.isBlank()){
+                throw new BusinessException(ErrorCode.ASR_REQUEST_FAILED);
+            }
+            tempTxt = Files.createTempFile("asr-", ".txt");
+            Files.writeString(tempTxt, transcript, StandardCharsets.UTF_8);
+
+            // 上传至MinIO
+            String objectKey = String.format(
+                    "analysis/%d/asr/%d/%s.txt",
+                    task.getId(),
+                    executionVersion,
+                    attemptId
+            );
+            StorageObjectInfo storageObjectInfo =
+                    objectStorageService.uploadWithChecksum(objectKey, tempTxt, "text/plain; charset=UTF-8");
+            analysisTaskTransactionService.completeAsrStage(
+                    task.getId(),
+                    executionVersion,
+                    attemptId,
+                    inputFingerprint,
+                    storageObjectInfo
+            );
+            return storageObjectInfo;
+
+        } catch (TaskExecutionLostException e) {
+
+            // 当前线程已经失去执行资格
+            log.warn(
+                    "ASR阶段执行权丢失，taskId={}, executionVersion={}, attemptId={}",
+                    task.getId(), executionVersion, attemptId
+            );
+
+            throw e;
+
+        } catch (BusinessException e) {
+
+            // 业务异常：使用原有错误码和错误信息
+            ErrorCode errorCode = e.getErrorCode();
+
+            log.warn(
+                    "ASR阶段业务执行失败，taskId={}, errorCode={}",
+                    task.getId(), errorCode.getCode()
+            );
+
+            safeFailStageExecution(
+                    task.getId(),
+                    executionVersion,
+                    AnalysisTaskStageCode.ASR,
+                    attemptId,
+                    errorCode
+            );
+
+            throw e;
+
+        } catch (Exception e) {
+
+        // 记录系统异常堆栈
+        log.error(
+                "ASR阶段执行失败，taskId={}, executionVersion={}, attemptId={}",
+                task.getId(), executionVersion, attemptId, e
+        );
+
+        // 使用通用系统错误码
+        ErrorCode errorCode = ErrorCode.INTERNAL_SERVER_ERROR;
+
+        // 安全标记阶段失败
+        safeFailStageExecution(
+                task.getId(),
+                executionVersion,
+                AnalysisTaskStageCode.ASR,
+                attemptId,
+                errorCode
+        );
+
+        throw new RuntimeException("ASR阶段执行失败", e);
+    } finally {
+            if (tempFile != null) {
+                try {
+                    Files.deleteIfExists(tempFile);
+                } catch (IOException e) {
+                    log.warn("临时文件清理失败", e);
+                }
+            }
+            if (tempTxt != null) {
+                try {
+                    Files.deleteIfExists(tempTxt);
+                } catch (IOException e) {
+                    log.warn("临时文件清理失败", e);
+                }
+            }
+        }
+    }
+
+    /**
+     * 执行LLM阶段
+     * @param task 任务
+     * @param transcriptInfo 转录结果信息
+     * @param executionVersion 执行版本
+     * @param stageRecord 阶段记录
+     * @return 视频摘要
+     */
+    private VideoSummary executeLlmStage(
+            AnalysisTask task,
+            StorageObjectInfo transcriptInfo,
+            Integer executionVersion,
+            AnalysisTaskStageRecord stageRecord
+    ){
+
+        // 参数校验
+        if (task == null || transcriptInfo == null || stageRecord == null
+                || executionVersion == null) {
+            throw new IllegalArgumentException("参数不合法");
+        }
+
+        if (!Objects.equals(
+                task.getExecutionVersion(),
+                executionVersion
+        )) {
+            throw new TaskExecutionLostException(
+                    "任务执行版本不匹配，taskId=" + task.getId()
+            );
+        }
+
+        if (!Objects.equals(
+                task.getId(),
+                stageRecord.getTaskId()
+        )) {
+            throw new IllegalArgumentException("阶段记录所属任务不匹配");
+        }
+
+        if (!Objects.equals(
+                stageRecord.getStageCode(),
+                AnalysisTaskStageCode.LLM_ANALYSIS.getCode()
+        )) {
+            throw new IllegalArgumentException("阶段类型不匹配");
+        }
+
+        if (transcriptInfo.sha256() == null || transcriptInfo.sha256().isBlank()
+                || transcriptInfo.objectKey() == null || transcriptInfo.objectKey().isBlank()) {
+            throw new BusinessException(ErrorCode.INVALID_REQUEST);
+        }
+
+        // 生成LLM指纹
+        String inputFingerprint = generateInputFingerprint(Map.of(
+                "sourceSha256", transcriptInfo.sha256(),
+                "provider", "siliconFlow",
+                "baseUrl", siliconFlowProperties.getBaseUrl(),
+                "llmModel", siliconFlowProperties.getLlmModel(),
+                "promptVersion", "video-summary-v1",
+                "schemaVersion", "video-summary-v1"
+        ));
+
+        // 检查历史结果能否服用
+        boolean canReuse = validateStageResult(
+                task,
+                stageRecord,
+                inputFingerprint
+        );
+
+
+
+        if (canReuse){
+            try {
+                VideoSummary summary = objectMapper.readValue(
+                        task.getResultJson(),
+                        VideoSummary.class
+                );
+                if (!VideoSummary.isValid(summary)) {
+                    throw new BusinessException(
+                            ErrorCode.INTERNAL_SERVER_ERROR
+                    );
+                }
+
+                analysisTaskTransactionService.completeLlmStageByReuse(
+                        task.getId(),
+                        executionVersion,
+                        stageRecord.getExecutionVersion(),
+                        stageRecord.getAttemptId(),
+                        inputFingerprint,
+                        task.getResultJson()
+                );
+
+                return summary;
+
+            } catch (JsonProcessingException e) {
+                throw new BusinessException(ErrorCode.INTERNAL_SERVER_ERROR);
+            }
+        }
+
+        if (Objects.equals(
+                stageRecord.getStatus(),
+                AnalysisTaskStageStatus.SUCCESS.getCode()
+        )) {
+            // 只有旧版本的 SUCCESS 才允许失效
+            Integer stageVersion = stageRecord.getExecutionVersion();
+            if (stageVersion == null) {
+                throw new BusinessException(ErrorCode.INTERNAL_SERVER_ERROR);
+            }
+            if (stageVersion.equals(executionVersion)) {
+                // 当前执行版本已经成功，但结果不可复用
+                throw new BusinessException(ErrorCode.INTERNAL_SERVER_ERROR);
+            }
+
+            if (stageVersion > executionVersion) {
+                // 阶段记录版本竟然比当前任务版本还大
+                // 属于数据状态异常
+                throw new BusinessException(ErrorCode.INTERNAL_SERVER_ERROR);
+            }
+
+            // 调用 invalidateStage()
+            // 4. 如果不能复用，先处理历史成功结果的失效问题。
+            int invalidateStageAffectRows = analysisTaskStageMapper.invalidateStage(
+                    task.getId(),
+                    stageRecord.getStageCode(),
+                    executionVersion,
+                    stageRecord.getExecutionVersion(),
+                    stageRecord.getAttemptId()
+            );
+            // affectedRows 必须等于 1
+            if(invalidateStageAffectRows != 1){
+                throw new TaskExecutionLostException(
+                        "阶段失效失败，任务执行权可能已丢失，taskId=" + task.getId()
+                );
+            }
+        }
+
+        // 生成attemptId
+        String attemptId = UUID.randomUUID().toString();
+        // 获取LLM阶段执行权
+        int claimStageAffectRows = analysisTaskStageMapper.claimStage(
+                task.getId(),
+                stageRecord.getStageCode(),
+                executionVersion,
+                attemptId
+        );
+
+        if (claimStageAffectRows != 1) {
+            throw new TaskExecutionLostException(
+                    "任务执行丢失，taskId=" + task.getId()
+            );
+        }
+
+        // 执行LLM分析
+        try {
+
+            String transcript;
+
+            try (InputStream inputStream =
+                         objectStorageService.download(transcriptInfo.objectKey())) {
+
+                transcript = IOUtils.toString(
+                        inputStream,
+                        StandardCharsets.UTF_8
+                );
+            }
+
+            // 到这里，输入流已经关闭
+
+            VideoSummary summary = llmService.summarize(transcript);
+
+            String resultJson = objectMapper.writeValueAsString(summary);
+
+            analysisTaskTransactionService.completeLlmStage(
+                    task.getId(),
+                    executionVersion,
+                    attemptId,
+                    inputFingerprint,
+                    resultJson
+            );
+
+            return summary;
+
+        } catch (TaskExecutionLostException e) {
+            throw e;
+        } catch (BusinessException e) {
+
+            ErrorCode errorCode = e.getErrorCode();
+            safeFailStageExecution(
+                    task.getId(),
+                    executionVersion,
+                    AnalysisTaskStageCode.LLM_ANALYSIS,
+                    attemptId,
+                    errorCode
+            );
+
+            throw e;
+
+        }  catch (Exception e) {
+
+            // 记录异常堆栈
+            log.error(
+                    "LLM阶段执行失败，taskId={}, executionVersion={}, attemptId={}",
+                    task.getId(), executionVersion, attemptId, e
+            );
+
+            ErrorCode errorCode = ErrorCode.INTERNAL_SERVER_ERROR;
+
+            // 安全标记阶段失败
+            safeFailStageExecution(
+                    task.getId(),
+                    executionVersion,
+                    AnalysisTaskStageCode.LLM_ANALYSIS,
+                    attemptId,
+                    errorCode
+            );
+
+            throw new RuntimeException("LLM阶段执行失败", e);
+        }
+
+    }
 
 }

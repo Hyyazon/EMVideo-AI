@@ -9,6 +9,7 @@ import com.hyya.emvideoai.enums.AnalysisTaskStatus;
 import com.hyya.emvideoai.enums.ErrorCode;
 import com.hyya.emvideoai.exception.BusinessException;
 import com.hyya.emvideoai.mapper.AnalysisTaskMapper;
+import com.hyya.emvideoai.mapper.AnalysisTaskStageMapper;
 import com.hyya.emvideoai.mapper.MediaMapper;
 import com.hyya.emvideoai.security.LoginUser;
 import com.hyya.emvideoai.service.AnalysisTaskService;
@@ -16,9 +17,12 @@ import com.hyya.emvideoai.service.impl.AnalysisTaskServiceImpl;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.mockito.Mock;
+import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
 import org.springframework.security.core.context.SecurityContextHolder;
 
@@ -31,14 +35,38 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
+@ExtendWith(MockitoExtension.class)
 class AnalysisTaskResultValidationTest {
 
     private static final Long USER_ID = 1L;
     private static final Long TASK_ID = 2L;
 
-    private final AnalysisTaskMapper taskMapper = mock(AnalysisTaskMapper.class);
-    private final AnalysisTaskService service = new AnalysisTaskServiceImpl(
-            mock(MediaMapper.class), taskMapper, new SiliconFlowProperties(), new ObjectMapper());
+    @Mock
+    private MediaMapper mediaMapper;
+
+    @Mock
+    private AnalysisTaskMapper taskMapper;
+
+    @Mock
+    private SiliconFlowProperties siliconFlowProperties;
+
+    @Mock
+    private AnalysisTaskStageMapper stageMapper;
+
+    private final ObjectMapper objectMapper = new ObjectMapper();
+
+    private AnalysisTaskServiceImpl service;
+
+    @BeforeEach
+    void setUp() {
+        service = new AnalysisTaskServiceImpl(
+                mediaMapper,
+                taskMapper,
+                siliconFlowProperties,
+                objectMapper,
+                stageMapper
+        );
+    }
 
     @BeforeEach
     void authenticateUser() {
@@ -113,6 +141,7 @@ class AnalysisTaskResultValidationTest {
                 Arguments.of("JSON 对象后有多余值", "{\"summary\":\"摘要\",\"keywords\":[],\"keyPoints\":[]} true")
         );
     }
+
 
     private void stubTask(AnalysisTaskStatus status, String resultJson) {
         AnalysisTaskDetailDTO task = new AnalysisTaskDetailDTO();

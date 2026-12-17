@@ -87,9 +87,22 @@ public class MinioStorageServiceImpl implements ObjectStorageService {
             Path filePath,
             String contentType
     ){
-        // 计算哈希值
-        String sha256 = calculateSha256(filePath);
+
+        // 参数校验
+        if (objectKey == null || objectKey.isBlank()
+                || filePath == null
+                || contentType == null || contentType.isBlank()) {
+            throw new IllegalArgumentException("上传参数不合法");
+        }
+
+        if (!Files.isRegularFile(filePath)
+                || !Files.isReadable(filePath)) {
+            throw new IllegalArgumentException("上传文件不存在或不可读取");
+        }
+
         try {
+            // 计算哈希值
+            String sha256 = calculateSha256(filePath);
             // 计算文件大小
             long fileSize = Files.size(filePath);
             // 重新打开输入流
