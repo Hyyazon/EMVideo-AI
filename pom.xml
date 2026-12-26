@@ -32,6 +32,13 @@
     </properties>
     <dependencies>
 
+        <!-- RocketMQ Java Client -->
+        <dependency>
+            <groupId>org.apache.rocketmq</groupId>
+            <artifactId>rocketmq-client</artifactId>
+            <version>5.5.0</version>
+        </dependency>
+
         <!--langchain4j-->
         <dependency>
             <groupId>dev.langchain4j</groupId>

@@ -22,6 +22,9 @@ public class AnalysisTaskRecoveryService {
 
     private final AnalysisSchedulerState schedulerState;
 
+    private final AnalysisTaskRecoveryTransactionService
+            recoveryTransactionService;
+
     private static final int MAX_RECOVERY_COUNT = 1;
 
     private static final int TASK_TIMEOUT_MINUTES = 10;
@@ -31,18 +34,40 @@ public class AnalysisTaskRecoveryService {
     @Transactional(rollbackFor = Exception.class)
     public void recoverOnStartup() {
 
-        // 1. 恢复未达到次数上限的 RUNNING 任务
+        // 1. 标记达到恢复次数上限的任务为失败
         int recoverFailedRows = analysisTaskMapper.failInterruptedTasks(
                 MAX_RECOVERY_COUNT,
                 ErrorCode.TASK_INTERRUPTED.getCode(),
-                ErrorCode.TASK_INTERRUPTED.getMessage());
+                ErrorCode.TASK_INTERRUPTED.getMessage()
+        );
 
-        // 2. 处理达到恢复次数上限的 RUNNING 任务
-        int recoverRows = analysisTaskMapper.recoverInterruptedTasks(MAX_RECOVERY_COUNT);
+        // 2. 查询可以恢复的中断任务
+        List<AnalysisTask> interruptedTasks =
+                analysisTaskMapper.selectRecoverableInterruptedTasks(
+                        MAX_RECOVERY_COUNT
+                );
 
-        // 3. 记录标记失败及恢复成功的任务数量
-        log.info("标记失败任务数量：{}，恢复成功任务数量：{}", recoverFailedRows, recoverRows);
+        int recoverRows = 0;
 
+        // 3. 逐个恢复任务并创建Outbox消息
+        for (AnalysisTask task : interruptedTasks) {
+
+            recoveryTransactionService
+                    .recoverInterruptedTaskAndDispatch(
+                            task.getId(),
+                            task.getExecutionVersion(),
+                            MAX_RECOVERY_COUNT
+                    );
+
+            recoverRows++;
+        }
+
+        // 4. 记录恢复结果
+        log.info(
+                "标记失败任务数量：{}，恢复成功任务数量：{}",
+                recoverFailedRows,
+                recoverRows
+        );
     }
 
     @Scheduled(fixedDelay = SCAN_INTERVAL_MS)
@@ -74,7 +99,10 @@ public class AnalysisTaskRecoveryService {
 
         // 1. 获取本地恢复资格
         if (!executionRegistry.register(taskId)) {
-            log.warn("任务已超时，但本地仍存在执行或恢复记录，taskId={}", taskId);
+            log.warn(
+                    "任务已超时，但本地仍存在执行或恢复记录，taskId={}",
+                    taskId
+            );
             return;
         }
 
@@ -82,22 +110,28 @@ public class AnalysisTaskRecoveryService {
 
             int affectedRows;
 
-            // 2. 判断恢复次数
+            // 2. 判断是否达到恢复次数上限
             if (task.getRecoveryCount() < MAX_RECOVERY_COUNT) {
 
-                affectedRows = analysisTaskMapper.recoverTimeoutTask(
-                        taskId,
-                        task.getExecutionVersion(),
-                        TASK_TIMEOUT_MINUTES,
-                        MAX_RECOVERY_COUNT
-                );
+                // 恢复主任务，并在同一事务内创建 Outbox 消息
+                affectedRows = recoveryTransactionService
+                        .recoverTimeoutTaskAndDispatch(
+                                taskId,
+                                task.getExecutionVersion(),
+                                TASK_TIMEOUT_MINUTES,
+                                MAX_RECOVERY_COUNT
+                        );
 
                 if (affectedRows == 1) {
-                    log.info("超时任务重新入队成功，taskId={}", taskId);
+                    log.info(
+                            "超时任务重新入队成功，taskId={}",
+                            taskId
+                    );
                 }
 
             } else {
 
+                // 达到恢复次数上限，直接标记任务失败
                 affectedRows = analysisTaskMapper.failTimeoutTask(
                         taskId,
                         task.getExecutionVersion(),
@@ -108,20 +142,26 @@ public class AnalysisTaskRecoveryService {
                 );
 
                 if (affectedRows == 1) {
-                    log.warn("超时任务达到恢复次数上限，taskId={}", taskId);
+                    log.warn(
+                            "超时任务达到恢复次数上限，taskId={}",
+                            taskId
+                    );
                 }
             }
 
             // 3. 条件更新未命中
             if (affectedRows == 0) {
-                log.debug("任务已不满足恢复条件，taskId={}", taskId);
+                log.debug(
+                        "任务已不满足恢复条件，taskId={}",
+                        taskId
+                );
             }
 
         } finally {
-            // 4. 只有成功注册的线程才能执行注销
+
+            // 4. 释放本地恢复资格
             executionRegistry.unregister(taskId);
         }
-
     }
 
 }

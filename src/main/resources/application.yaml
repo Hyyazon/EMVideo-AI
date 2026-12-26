@@ -8,6 +8,11 @@ spring:
     multipart:
       max-file-size: 100MB
       max-request-size: 110MB
+  task:
+    scheduling:
+      pool:
+        size: 4
+      thread-name-prefix: emvideo-scheduler-
 
   datasource:
     url: jdbc:mysql://localhost:3306/emvideo_ai?serverTimezone=UTC&characterEncoding=UTF-8
@@ -66,6 +71,25 @@ ai:
 app:
   scheduling:
     enabled: true
+
+  task:
+    dispatch-mode: database # rocketmq
+
+  rocketmq:
+    enabled: false
+    name-server: 127.0.0.1:19876
+    producer-group: emvideo-analysis-producer
+    topic: emvideo-analysis-task
+    publisher-enabled: false
+    send-timeout-ms: 3000
+    publish-delay-ms: 1000
+    recover-delay-ms: 10000
+    inspect-delay-ms: 60000
+    consumer-enabled: false
+    consumer-group: emvideo-analysis-consumer
+    consume-threads: 3
+    max-reconsume-times: 5
+    consume-timeout-minutes: 30
 
 media:
   ffmpeg-version: "8.1.2"

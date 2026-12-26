@@ -1,11 +1,12 @@
 package com.hyya.emvideoai;
 
+import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.hyya.emvideoai.domain.pojo.AnalysisTask;
+import com.hyya.emvideoai.domain.pojo.AnalysisTaskOutbox;
 import com.hyya.emvideoai.enums.ErrorCode;
 import com.hyya.emvideoai.mapper.AnalysisTaskMapper;
-import com.hyya.emvideoai.support.AnalysisSchedulerState;
-import com.hyya.emvideoai.support.AnalysisTaskExecutionRegistry;
-import com.hyya.emvideoai.support.AnalysisTaskRecoveryService;
+import com.hyya.emvideoai.mapper.AnalysisTaskOutboxMapper;
+import com.hyya.emvideoai.support.*;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -16,6 +17,7 @@ import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.context.TestComponent;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Import;
+import org.springframework.dao.DuplicateKeyException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.context.DynamicPropertyRegistry;
@@ -42,7 +44,13 @@ class AnalysisTaskTimeoutRecoveryTest {
     @Configuration(proxyBeanMethods = false)
     @EnableAutoConfiguration
     @MapperScan(basePackageClasses = AnalysisTaskMapper.class)
-    @Import({AnalysisTaskRecoveryService.class, AnalysisTaskExecutionRegistry.class, AnalysisSchedulerState.class})
+    @Import({
+            AnalysisTaskRecoveryService.class,
+            AnalysisTaskExecutionRegistry.class,
+            AnalysisSchedulerState.class,
+            AnalysisTaskRecoveryTransactionService.class,
+            AnalysisTaskOutboxService.class
+    })
     static class TimeoutTestConfiguration {
     }
 
@@ -66,7 +74,14 @@ class AnalysisTaskTimeoutRecoveryTest {
     private AnalysisSchedulerState schedulerState;
 
     @Autowired
+    private AnalysisTaskOutboxMapper outboxMapper;
+
+    @Autowired
     private JdbcTemplate jdbcTemplate;
+
+    @Autowired
+    private AnalysisTaskRecoveryTransactionService
+            recoveryTransactionService;
 
     private final List<Long> testTaskIds = new ArrayList<>();
 
@@ -83,6 +98,14 @@ class AnalysisTaskTimeoutRecoveryTest {
             executionRegistry.unregister(taskId);
             analysisTaskMapper.deleteById(taskId);
         }
+    }
+
+    private List<AnalysisTaskOutbox> findOutboxEvents(Long taskId) {
+
+        return outboxMapper.selectList(
+                new LambdaQueryWrapper<AnalysisTaskOutbox>()
+                        .eq(AnalysisTaskOutbox::getTaskId, taskId)
+        );
     }
 
     private AnalysisTask createTask(
@@ -150,6 +173,18 @@ class AnalysisTaskTimeoutRecoveryTest {
         assertNull(actual.getFinishTime());
 
         assertFalse(executionRegistry.isExecuting(task.getId()));
+
+        List<AnalysisTaskOutbox> events =
+                findOutboxEvents(task.getId());
+
+        assertEquals(1, events.size());
+
+        AnalysisTaskOutbox event = events.get(0);
+
+        assertEquals(task.getId(), event.getTaskId());
+        assertEquals(3, event.getExpectedExecutionVersion());
+        assertEquals(0, event.getStatus());
+        assertEquals(0, event.getSendAttemptCount());
     }
 
     @Test
@@ -173,6 +208,8 @@ class AnalysisTaskTimeoutRecoveryTest {
 
         // Worker 的执行记录不能被扫描线程删除
         assertTrue(executionRegistry.isExecuting(task.getId()));
+
+        assertTrue(findOutboxEvents(task.getId()).isEmpty());
     }
 
     @Test
@@ -200,6 +237,8 @@ class AnalysisTaskTimeoutRecoveryTest {
         assertEquals("测试转录文本", actual.getTranscript());
 
         assertFalse(executionRegistry.isExecuting(task.getId()));
+
+        assertTrue(findOutboxEvents(task.getId()).isEmpty());
     }
 
     @Test
@@ -214,6 +253,8 @@ class AnalysisTaskTimeoutRecoveryTest {
 
         assertEquals(1, actual.getStatus());
         assertEquals(0, actual.getRecoveryCount());
+
+        assertTrue(findOutboxEvents(task.getId()).isEmpty());
     }
 
     @Test
@@ -293,6 +334,199 @@ class AnalysisTaskTimeoutRecoveryTest {
 
         assertEquals(0, actual.getStatus());
         assertEquals(1, actual.getRecoveryCount());
+
+        assertEquals(1, findOutboxEvents(task.getId()).size());
+
+    }
+
+    @Test
+    void shouldRollbackRecoveryWhenOutboxInsertFails() {
+
+        // 1. 创建执行版本为2的超时任务
+        AnalysisTask task = createTask(1, 0, 20);
+
+        // 2. 提前插入版本为3的Outbox消息
+        AnalysisTaskOutbox outbox = new AnalysisTaskOutbox();
+
+        outbox.setTaskId(task.getId());
+        outbox.setExpectedExecutionVersion(3);
+        outbox.setStatus(0);
+        outbox.setSendAttemptCount(0);
+
+        assertEquals(1, outboxMapper.insert(outbox));
+
+        // 3. 执行恢复操作，预期产生唯一键冲突
+        assertThrows(
+                DuplicateKeyException.class,
+                () -> recoveryTransactionService
+                        .recoverTimeoutTaskAndDispatch(
+                                task.getId(),
+                                task.getExecutionVersion(),
+                                TIMEOUT_MINUTES,
+                                1
+                        )
+        );
+
+        // 4. 重新查询主任务
+        AnalysisTask actual =
+                analysisTaskMapper.selectById(task.getId());
+
+        // 5. 验证主任务恢复操作已经回滚
+        assertEquals(1, actual.getStatus());
+        assertEquals(2, actual.getExecutionVersion());
+        assertEquals(0, actual.getRecoveryCount());
+        assertNotNull(actual.getStartTime());
+
+        // 6. 验证数据库中只有提前插入的消息
+        List<AnalysisTaskOutbox> events =
+                findOutboxEvents(task.getId());
+
+        assertEquals(1, events.size());
+        assertEquals(outbox.getId(), events.get(0).getId());
+    }
+
+    @Test
+    void shouldRecoverInterruptedTasksAndCreateOutboxEvents() {
+
+        // 1. 创建可以恢复的任务
+        AnalysisTask recoverable1 = createTask(1, 0, 2);
+        AnalysisTask recoverable2 = createTask(1, 0, 20);
+
+        // 2. 创建达到恢复次数上限的任务
+        AnalysisTask exhausted = createTask(1, 1, 20);
+
+        // 3. 创建不需要恢复的任务
+        AnalysisTask queued = createTask(0, 0, 20);
+        AnalysisTask succeeded = createTask(2, 0, 20);
+
+        // 4. 模拟系统启动恢复
+        recoveryService.recoverOnStartup();
+
+        // 5. 验证可恢复任务
+        for (AnalysisTask task : List.of(recoverable1, recoverable2)) {
+
+            AnalysisTask actual =
+                    analysisTaskMapper.selectById(task.getId());
+
+            assertEquals(0, actual.getStatus());
+            assertEquals(0, actual.getStage());
+            assertEquals(1, actual.getRecoveryCount());
+
+            // 启动恢复不增加执行版本
+            assertEquals(task.getExecutionVersion(),
+                    actual.getExecutionVersion());
+
+            assertNull(actual.getStartTime());
+            assertNull(actual.getFinishTime());
+
+            List<AnalysisTaskOutbox> events =
+                    findOutboxEvents(task.getId());
+
+            assertEquals(1, events.size());
+
+            AnalysisTaskOutbox event = events.get(0);
+
+            assertEquals(task.getId(), event.getTaskId());
+            assertEquals(task.getExecutionVersion(),
+                    event.getExpectedExecutionVersion());
+
+            assertEquals(0, event.getStatus());
+            assertEquals(0, event.getSendAttemptCount());
+        }
+
+        // 6. 达到恢复次数上限的任务
+        AnalysisTask failed =
+                analysisTaskMapper.selectById(exhausted.getId());
+
+        assertEquals(3, failed.getStatus());
+        assertEquals(
+                ErrorCode.TASK_INTERRUPTED.getCode(),
+                failed.getErrorCode()
+        );
+
+        assertTrue(findOutboxEvents(exhausted.getId()).isEmpty());
+
+        // 7. 非RUNNING任务不受影响
+        assertEquals(0, analysisTaskMapper
+                .selectById(queued.getId()).getStatus());
+
+        assertEquals(2, analysisTaskMapper
+                .selectById(succeeded.getId()).getStatus());
+
+        assertTrue(findOutboxEvents(queued.getId()).isEmpty());
+        assertTrue(findOutboxEvents(succeeded.getId()).isEmpty());
+    }
+
+    @Test
+    void shouldNotCreateDuplicateEventsDuringStartupRecovery() {
+
+        AnalysisTask task = createTask(1, 0, 20);
+
+        // 模拟连续执行两次启动恢复
+        recoveryService.recoverOnStartup();
+        recoveryService.recoverOnStartup();
+
+        AnalysisTask actual =
+                analysisTaskMapper.selectById(task.getId());
+
+        assertEquals(0, actual.getStatus());
+        assertEquals(1, actual.getRecoveryCount());
+
+        assertEquals(task.getExecutionVersion(),
+                actual.getExecutionVersion());
+
+        assertEquals(1, findOutboxEvents(task.getId()).size());
+    }
+
+    @Test
+    void shouldRollbackAllStartupRecoveryWhenOutboxInsertFails() {
+
+        // 1. 创建两个可以恢复的任务
+        AnalysisTask task1 = createTask(1, 0, 20);
+        AnalysisTask task2 = createTask(1, 0, 20);
+
+        // 2. 提前为第二个任务创建相同版本的Outbox消息
+        AnalysisTaskOutbox outbox = new AnalysisTaskOutbox();
+
+        outbox.setTaskId(task2.getId());
+        outbox.setExpectedExecutionVersion(
+                task2.getExecutionVersion()
+        );
+        outbox.setStatus(0);
+        outbox.setSendAttemptCount(0);
+
+        assertEquals(1, outboxMapper.insert(outbox));
+
+        // 3. 启动恢复时发生唯一键冲突
+        assertThrows(
+                DuplicateKeyException.class,
+                recoveryService::recoverOnStartup
+        );
+
+        // 4. 验证两个任务均已回滚
+        for (AnalysisTask task : List.of(task1, task2)) {
+
+            AnalysisTask actual =
+                    analysisTaskMapper.selectById(task.getId());
+
+            assertEquals(1, actual.getStatus());
+            assertEquals(0, actual.getRecoveryCount());
+
+            assertEquals(task.getExecutionVersion(),
+                    actual.getExecutionVersion());
+
+            assertNotNull(actual.getStartTime());
+        }
+
+        // 5. 第一个任务新增的Outbox消息已经回滚
+        assertTrue(findOutboxEvents(task1.getId()).isEmpty());
+
+        // 6. 第二个任务只保留预先插入的消息
+        List<AnalysisTaskOutbox> events =
+                findOutboxEvents(task2.getId());
+
+        assertEquals(1, events.size());
+        assertEquals(outbox.getId(), events.get(0).getId());
     }
 
 

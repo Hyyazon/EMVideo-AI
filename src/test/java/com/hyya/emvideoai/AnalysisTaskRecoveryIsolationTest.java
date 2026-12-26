@@ -1,5 +1,6 @@
 package com.hyya.emvideoai;
 
+import com.hyya.emvideoai.support.*;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
@@ -8,9 +9,6 @@ import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
 import com.hyya.emvideoai.domain.pojo.AnalysisTask;
 import com.hyya.emvideoai.mapper.AnalysisTaskMapper;
-import com.hyya.emvideoai.support.AnalysisSchedulerState;
-import com.hyya.emvideoai.support.AnalysisTaskExecutionRegistry;
-import com.hyya.emvideoai.support.AnalysisTaskRecoveryService;
 
 import static org.junit.jupiter.api.Assertions.assertFalse;
 
@@ -32,11 +30,21 @@ class AnalysisTaskRecoveryIsolationTest {
 
         schedulerState.markReady();
 
+        AnalysisTaskOutboxService outboxService =
+                mock(AnalysisTaskOutboxService.class);
+
+        AnalysisTaskRecoveryTransactionService transactionService =
+                new AnalysisTaskRecoveryTransactionService(
+                        mapper,
+                        outboxService
+                );
+
         AnalysisTaskRecoveryService recoveryService =
                 new AnalysisTaskRecoveryService(
                         mapper,
                         registry,
-                        schedulerState
+                        schedulerState,
+                        transactionService
                 );
 
         // 1. 创建三个超时任务
@@ -92,6 +100,20 @@ class AnalysisTaskRecoveryIsolationTest {
             // 验证本地执行记录均已清除
             assertFalse(registry.isExecuting(taskId));
         }
+
+        // 第一个任务恢复成功，创建派发事件
+        verify(outboxService, times(1))
+                .createDispatchEvent(1001L, 2);
+
+        // 第二个任务恢复失败，不创建派发事件
+        verify(outboxService, never())
+                .createDispatchEvent(eq(1002L), anyInt());
+
+        // 第三个任务不受第二个任务影响
+        verify(outboxService, times(1))
+                .createDispatchEvent(1003L, 2);
+
+
     }
 
     private AnalysisTask createTask(Long taskId) {

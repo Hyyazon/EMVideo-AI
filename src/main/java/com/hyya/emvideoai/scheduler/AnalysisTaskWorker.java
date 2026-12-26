@@ -110,7 +110,7 @@ public class AnalysisTaskWorker {
     }
 
     /**
-     * 新执行分析任务
+     * 执行分析任务内部逻辑
      * @param taskId 任务ID
      */
     private void doExecuteTask(Long taskId) {
@@ -128,6 +128,127 @@ public class AnalysisTaskWorker {
         if (task == null) {
             return;
         }
+
+        executeClaimedTask(task);
+
+    }
+
+    /**
+     * 执行MQ分析任务
+     * @param taskId 任务ID
+     * @param expectedExecutionVersion 任务执行版本
+     * @return 任务执行结果
+     */
+    public TaskDispatchResult executeTaskByMessage(
+            Long taskId,
+            Integer expectedExecutionVersion
+    ) {
+
+        // 1. 参数校验
+        if (taskId == null || taskId <= 0
+                || expectedExecutionVersion == null
+                || expectedExecutionVersion < 0) {
+
+            throw new IllegalArgumentException("任务消息参数不合法");
+        }
+
+        // 2. 获取本地执行资格
+        if (!executionRegistry.register(taskId)) {
+
+            return resolveUnclaimedTask(
+                    taskId,
+                    expectedExecutionVersion
+            );
+        }
+
+        try {
+
+            // 3. 根据消息版本抢占任务
+            AnalysisTask task =
+                    analysisTaskTransactionService.claimAndLoadByVersion(
+                            taskId,
+                            expectedExecutionVersion
+                    );
+
+            // 4. 未获得执行资格
+            if (task == null) {
+
+                return resolveUnclaimedTask(
+                        taskId,
+                        expectedExecutionVersion
+                );
+            }
+
+            // 5. 执行已领取的任务
+            executeClaimedTask(task);
+
+            return TaskDispatchResult.ACCEPTED;
+
+        } finally {
+
+            // 6. 释放本地执行资格
+            executionRegistry.unregister(taskId);
+        }
+    }
+
+    /**
+     * 解析未抢占的任务
+     * @param taskId 任务ID
+     * @param expectedExecutionVersion 任务执行版本
+     * @return 任务执行结果
+     */
+    private TaskDispatchResult resolveUnclaimedTask(
+            Long taskId,
+            Integer expectedExecutionVersion
+    ) {
+
+        AnalysisTask latest =
+                analysisTaskMapper.selectById(taskId);
+
+        // 1. 任务已不存在
+        if (latest == null) {
+            return TaskDispatchResult.OBSOLETE;
+        }
+
+        Integer currentVersion = latest.getExecutionVersion();
+
+        if (currentVersion == null) {
+            throw new IllegalStateException("任务执行版本为空");
+        }
+
+        // 2. 历史消息
+        if (currentVersion > expectedExecutionVersion) {
+            return TaskDispatchResult.OBSOLETE;
+        }
+
+        // 3. 消息版本异常地领先于数据库版本
+        if (currentVersion < expectedExecutionVersion) {
+            return TaskDispatchResult.RETRY_LATER;
+        }
+
+        // 4. 已进入终态
+        if (Objects.equals(
+                latest.getStatus(),
+                AnalysisTaskStatus.SUCCESS.getCode()
+        ) || Objects.equals(
+                latest.getStatus(),
+                AnalysisTaskStatus.FAILED.getCode()
+        )) {
+            return TaskDispatchResult.OBSOLETE;
+        }
+
+        // 5. 当前任务可能只是暂时无法领取
+        return TaskDispatchResult.RETRY_LATER;
+    }
+
+    /**
+     * 执行已抢占的任务
+     * @param task 任务
+     */
+
+    private void executeClaimedTask(AnalysisTask task) {
+
+        Long taskId = task.getId();
 
         Integer executionVersion = task.getExecutionVersion();
 
@@ -150,12 +271,12 @@ public class AnalysisTaskWorker {
 
             // 4. 执行音频提取阶段
             updateStage(taskId, executionVersion, AnalysisTaskStage.AUDIO_EXTRACTION);
-             StorageObjectInfo audioInfo = executeAudioExtractionStage(
-                     task,
-                     media,
-                     executionVersion,
-                     stageMap.get(AnalysisTaskStageCode.AUDIO_EXTRACTION.getCode())
-             );
+            StorageObjectInfo audioInfo = executeAudioExtractionStage(
+                    task,
+                    media,
+                    executionVersion,
+                    stageMap.get(AnalysisTaskStageCode.AUDIO_EXTRACTION.getCode())
+            );
 
             // 5. 执行 ASR 阶段
             updateStage(taskId, executionVersion, AnalysisTaskStage.TRANSCRIBING);
@@ -204,6 +325,7 @@ public class AnalysisTaskWorker {
             );
 
         }
+
     }
 
     /**

@@ -23,6 +23,7 @@ import com.hyya.emvideoai.mapper.AnalysisTaskMapper;
 import com.hyya.emvideoai.mapper.AnalysisTaskStageMapper;
 import com.hyya.emvideoai.mapper.MediaMapper;
 import com.hyya.emvideoai.service.AnalysisTaskService;
+import com.hyya.emvideoai.support.AnalysisTaskOutboxService;
 import com.hyya.emvideoai.utils.SecurityUtils;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -51,6 +52,8 @@ public class AnalysisTaskServiceImpl implements AnalysisTaskService {
     private final static int maxRetryCount = 2;
 
     private final AnalysisTaskStageMapper analysisTaskStageMapper;
+
+    private final AnalysisTaskOutboxService analysisTaskOutboxService;
 
     /**
      * 提交任务
@@ -111,6 +114,11 @@ public class AnalysisTaskServiceImpl implements AnalysisTaskService {
         }
 
         initializeStages(analysisTask);
+
+        analysisTaskOutboxService.createDispatchEvent(
+                analysisTask.getId(),
+                analysisTask.getExecutionVersion()
+        );
 
         // 返回任务id
         return analysisTask.getId();
@@ -269,6 +277,12 @@ public class AnalysisTaskServiceImpl implements AnalysisTaskService {
         if (affectedRows != 1) {
             throw new BusinessException(ErrorCode.TASK_STATE_CONFLICT);
         }
+
+        // 创建本次重试对应的 Outbox 派发事件
+        analysisTaskOutboxService.createDispatchEvent(
+                taskId,
+                executionVersion
+        );
 
         log.info(
                 "分析任务重新进入队列，taskId={}, mediaId={}, retryCount={}",

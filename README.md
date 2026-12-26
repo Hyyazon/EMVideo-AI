@@ -9,6 +9,7 @@
 ![LangChain4j](https://img.shields.io/badge/LangChain4j-1.16.3-black)
 ![MinIO](https://img.shields.io/badge/MinIO-Storage-C72C48)
 ![FFmpeg](https://img.shields.io/badge/FFmpeg-Media-007808)
+![RocketMQ](https://img.shields.io/badge/RocketMQ-5.5.0-D77310)
 
 </div>
 
@@ -369,6 +370,116 @@ dc down
 - 多实例部署与任务协调
 - 服务器安全加固及监控
 
+
+## RocketMQ 可选部署（V2.2）
+
+项目默认使用 database 调度模式，无需启动 RocketMQ。
+
+如需使用消息驱动调度，可以通过项目提供的独立
+Docker Compose 配置部署 RocketMQ 5.5.0。
+
+当前配置主要用于 Spring Boot 在宿主机运行的本地开发环境。
+
+### 1. 启动 RocketMQ
+
+进入部署目录：
+
+```powershell
+cd deploy/rocketmq
+```
+
+首次部署或重新创建数据卷时，
+如 Broker 存储目录存在权限问题，可在启动 Broker 前初始化目录权限：
+
+```powershell
+docker compose -p emvideo-rocketmq run --rm --no-deps --user 0 --entrypoint sh broker -c "chown -R 3000:3000 /home/rocketmq/store /home/rocketmq/logs"
+```
+
+启动服务：
+
+```powershell
+docker compose -p emvideo-rocketmq up -d
+```
+
+检查服务状态：
+
+```powershell
+docker compose -p emvideo-rocketmq ps
+```
+
+检查 Broker 注册情况：
+
+```powershell
+docker exec emvideo-rocketmq-broker sh mqadmin clusterList -n namesrv:9876
+```
+
+端口配置如下：
+
+| 服务       | 宿主机端口 |
+| ---------- | ---------- |
+| NameServer | 19876      |
+| Broker     | 11911      |
+| Broker VIP | 11909      |
+
+所有端口仅绑定宿主机回环地址。
+
+### 2. 创建业务 Topic
+
+Broker 默认关闭自动创建 Topic。
+
+首次部署时，需要在 Broker 注册成功后创建业务 Topic：
+
+```powershell
+docker exec emvideo-rocketmq-broker sh mqadmin updateTopic -n namesrv:9876 -c EmvideoCluster -t emvideo-analysis-task -r 4 -w 4 -a +message.type=NORMAL
+```
+
+项目使用以下消息配置：
+
+| 配置             | 默认值                    |
+| ---------------- | ------------------------- |
+| Topic            | emvideo-analysis-task     |
+| Tag              | ANALYSIS_TASK             |
+| Producer Group   | emvideo-analysis-producer |
+| Consumer Group   | emvideo-analysis-consumer |
+| 消费线程数       | 3                         |
+| 最大重新消费次数 | 5                         |
+| 消费超时         | 30 分钟                   |
+
+### 3. 开启 RocketMQ 调度模式
+
+修改 application.yaml 对应配置，或使用 Spring Boot 启动参数覆盖。
+
+在 IDEA 的 Program arguments 中配置：
+
+```text
+--app.task.dispatch-mode=rocketmq
+--app.rocketmq.enabled=true
+--app.rocketmq.publisher-enabled=true
+--app.rocketmq.consumer-enabled=true
+--app.scheduling.enabled=true
+```
+
+NameServer 默认连接地址为 127.0.0.1:19876。
+
+切换调度模式前应停止正在运行的后端应用，
+避免不同调度模式的应用实例同时运行。
+
+如需恢复数据库调度模式，
+停止应用，并恢复 database 模式及 RocketMQ 相关关闭配置后重新启动。
+
+### 4. 数据持久化与部署限制
+
+RocketMQ 使用 Docker Named Volume 保存消息数据和日志。
+
+当前采用单 Broker、同步刷盘及本地回环网络配置，
+尚未部署 RocketMQ 高可用集群。
+
+如果将 Spring Boot 后端也部署到 Docker 容器中，
+应重新配置 NameServer 地址、Broker 对外广播地址及容器网络，
+不能直接沿用当前宿主机回环地址配置。
+
+不要随意执行 docker compose down -v，
+避免删除消息存储数据卷。
 
 
 # 核心技术设计与开发复盘
@@ -954,7 +1065,304 @@ V2.1 在此基础上进一步解决阶段级恢复、重复计算、
 当前仍然使用 MySQL 持久化任务及定时轮询调度，
 尚未引入消息队列。
 
-### 7. 当前方案的局限性
+### 7. 基于 RocketMQ 与 Transactional Outbox 的可靠任务调度（V2.2）
+
+#### 7.1 引入消息队列的原因
+
+在 V1 和 V2.1 中，项目使用 MySQL 持久化任务状态，
+通过 Spring Task 定时扫描等待执行的任务，并交由线程池执行。
+
+这种方案能够满足基础异步处理和异常恢复需求，
+但随着任务数量增加，也存在一定的局限性：
+
+- 调度器需要持续轮询数据库。
+- 任务派发与数据库扫描机制存在较强的关联。
+- 消息传递和业务执行需要自行设计恢复机制。
+- 后续扩展任务调度能力存在一定成本。
+
+因此，在 V2.2 中引入 RocketMQ 作为可选的任务派发组件。
+
+本次改造并未重新实现视频分析流程，
+而是在 V2.1 的可靠执行机制之上增加消息驱动调度。
+
+MySQL 仍然是任务状态和执行权的最终数据来源，
+RocketMQ 主要负责传递任务执行通知。
+
+#### 7.2 Transactional Outbox 架构设计
+
+引入消息队列后，需要解决数据库事务与消息发送之间的一致性问题。
+
+例如，数据库任务创建成功，但 RocketMQ 消息发送失败，
+可能导致任务长期处于等待执行状态。
+
+反过来，如果消息发送成功，但数据库事务回滚，
+消费者也可能收到一个实际不存在的任务。
+
+由于普通 MySQL 本地事务无法直接覆盖 RocketMQ 消息发送操作，
+项目采用 Transactional Outbox（本地消息表）方案。
+
+整体架构如下：
+
+```mermaid
+flowchart TD
+    A[用户提交或恢复任务] --> B[MySQL 本地事务]
+    B --> C[主任务及必要的阶段记录]
+    B --> D[Outbox 消息记录]
+    D --> E[Outbox Publisher]
+    E --> F[RocketMQ Broker]
+    F --> G[Message Listener]
+    G --> H[版本化 CAS 任务抢占]
+    H --> I[AnalysisTaskWorker]
+    I --> J[FFmpeg]
+    J --> K[ASR]
+    K --> L[LLM]
+    L --> M[更新任务及阶段结果]
+```
+
+在同一个数据库事务中完成业务数据变更与 Outbox 消息写入。
+
+事务提交之后，由独立的 Publisher 扫描 Outbox 并发送消息。
+
+目前以下四种业务场景均接入 Outbox：
+
+- 用户首次提交分析任务。
+- 用户主动重试失败任务。
+- 运行期间超时任务恢复。
+- 应用启动时中断任务恢复。
+
+Outbox 服务使用 Propagation.MANDATORY，
+要求调用方已经存在数据库事务，避免脱离业务事务单独创建消息。
+
+#### 7.3 Outbox 消息状态机
+
+通过 Flyway V8 迁移新增 analysis_task_outbox 表。
+
+消息状态独立于分析任务状态，主要包括：
+
+| 状态    | 编码 | 含义                   |
+| ------- | ---- | ---------------------- |
+| WAITING | 0    | 等待发送               |
+| SENDING | 1    | 正在发送               |
+| SENT    | 2    | 已获得发送成功确认     |
+| DEAD    | 3    | 已耗尽自动发送尝试次数 |
+
+状态转换如下：
+
+```mermaid
+stateDiagram-v2
+    [*] --> WAITING
+    WAITING --> SENDING: CAS 抢占
+    SENDING --> SENT: SEND_OK
+    SENDING --> WAITING: 发送失败或租约过期，仍可重试
+    SENDING --> DEAD: 达到发送次数上限
+    DEAD --> WAITING: 受控人工重投
+    SENT --> WAITING: 任务长期未领取，受控人工重投
+```
+
+消息表通过联合唯一索引：
+
+```sql
+CREATE UNIQUE INDEX uk_task_execution_version
+ON analysis_task_outbox(task_id, expected_execution_version);
+```
+
+限制同一个任务、同一个入队版本最多存在一条 Outbox 记录。
+
+SENT 仅表示获得 Broker 发送成功确认，
+不代表消费者已经执行任务，也不代表视频分析成功。
+
+#### 7.4 消息抢占、发送令牌与租约机制
+
+Publisher 首先查询满足发送条件的消息，
+然后通过数据库 CAS 条件更新获取消息发送权。
+
+抢占成功后：
+
+1. 将消息状态修改为 SENDING。
+2. 增加 send_attempt_count。
+3. 生成本次发送尝试对应的 send_token。
+4. 设置 lease_expire_time。
+
+发送令牌用于区分同一条消息的不同发送尝试。
+
+消息发送成功、失败重试、标记 DEAD 等操作，
+均需要校验消息状态及 send_token，
+防止已经失去发送权的 Publisher 修改新的发送尝试。
+
+租约用于处理 Publisher 在发送期间异常退出、
+发送结果未知或数据库确认操作失败等场景。
+
+当租约过期后，系统根据当前发送尝试次数决定重新入队或标记 DEAD。
+
+当前主要配置如下：
+
+| 配置                     | 默认值    |
+| ------------------------ | --------- |
+| 单次扫描消息数量         | 20        |
+| 最大 Outbox 发送尝试次数 | 5         |
+| 发送租约                 | 30 秒     |
+| 失败重试延迟             | 10 秒     |
+| Publisher 扫描延迟       | 1 秒      |
+| 租约恢复扫描延迟         | 10 秒     |
+| Producer 同步发送超时    | 3000 毫秒 |
+
+项目关闭 RocketMQ Java Client 的同步发送自动重试，
+由 Outbox 统一管理发送尝试预算及重试时间。
+
+需要注意，发送尝试次数在抢占消息时增加，
+并不等同于 Broker 实际收到的消息数量。
+
+#### 7.5 消费幂等性与执行版本控制
+
+由于消息发送结果可能存在不确定性，
+系统不能假设每一条消息只会被消费一次。
+
+分析任务消息包含以下字段：
+
+| 字段                     | 作用                       |
+| ------------------------ | -------------------------- |
+| eventId                  | Outbox 消息唯一标识        |
+| taskId                   | 分析任务 ID                |
+| expectedExecutionVersion | 消息对应的预期任务执行版本 |
+| schemaVersion            | 消息结构版本               |
+
+消费者收到消息后，首先校验消息结构，
+然后调用 AnalysisTaskWorker 的消息执行入口。
+
+任务领取使用带有预期执行版本的 CAS 条件更新：
+
+```sql
+UPDATE analysis_task
+SET status = 1,
+    start_time = NOW(),
+    finish_time = NULL,
+    execution_version = execution_version + 1
+WHERE id = #{taskId}
+  AND status = 0
+  AND execution_version = #{expectedExecutionVersion};
+```
+
+因此，只有当前处于 QUEUED 状态且执行版本匹配的任务，
+才能被成功领取。
+
+对于重复投递或延迟到达的历史消息，
+如果任务版本已经变化，则不能再次领取任务。
+
+消费者根据 Worker 返回结果决定消费确认方式：
+
+| Worker 返回结果 | 消费结果        |
+| --------------- | --------------- |
+| ACCEPTED        | CONSUME_SUCCESS |
+| OBSOLETE        | CONSUME_SUCCESS |
+| RETRY_LATER     | RECONSUME_LATER |
+
+其中 ACCEPTED 表示任务已经被成功领取，
+后续业务结果由数据库任务状态机管理，
+不代表视频分析一定成功。
+
+该机制实现业务层面的幂等处理和旧版本隔离，
+但不提供消息系统层面的 Exactly Once 保证。
+
+#### 7.6 缺失消息补偿与异常消息治理
+
+为了处理历史等待任务、调度数据异常以及发送次数耗尽等场景，
+项目增加了 Outbox 补偿与巡检机制。
+
+**缺失消息补偿：**
+
+定期查询处于 QUEUED 状态，
+但缺少当前执行版本对应 Outbox 记录的任务，
+并补建相应消息。
+
+联合唯一索引用于约束重复消息记录。
+
+**异常消息巡检：**
+
+定期检查以下情况：
+
+- 当前任务仍处于 QUEUED，但对应 Outbox 已经 DEAD。
+- 当前任务仍处于 QUEUED，但对应 Outbox 已经 SENT 超过 30 分钟。
+
+异常巡检主要负责记录告警信息，
+不会无条件重置发送次数或自动无限重投。
+
+对于需要重新派发的异常消息，
+系统支持在校验任务状态、执行版本和原消息状态后，
+由运维人员受控恢复原 Outbox 记录。
+
+当前人工重投主要通过受控数据库操作完成，
+尚未提供独立的运维管理界面和完整审计机制。
+
+#### 7.7 双调度模式
+
+V2.2 保留原有数据库扫描调度方式。
+
+系统支持两种调度模式：
+
+| 模式     | 任务派发方式               | 是否依赖 RocketMQ |
+| -------- | -------------------------- | ----------------- |
+| database | MySQL 定时扫描及线程池     | 否                |
+| rocketmq | Outbox + RocketMQ Consumer | 是                |
+
+数据库调度入口和 MQ 调度入口最终复用同一个业务执行方法。
+
+因此，无论采用哪种调度方式，
+V2.1 的阶段级状态机、执行版本控制、
+attempt_id、输入指纹和历史产物复用机制均继续生效。
+
+系统通过条件装配和启动配置校验控制调度模式，
+避免数据库调度与 MQ 业务派发同时开启。
+
+默认使用 database 模式，以兼容原有部署方式。
+
+#### 7.8 测试与验证
+
+V2.2 使用 JUnit、Mockito、真实 MySQL 集成测试
+以及本地 RocketMQ 环境进行验证。
+
+主要测试场景包括：
+
+- 主任务与 Outbox 消息事务一致性。
+- 用户重复提交与消息唯一性约束。
+- 主动重试、超时恢复和启动恢复时创建调度消息。
+- Outbox 消息抢占及发送令牌隔离。
+- 消息发送失败后的有限重试。
+- 发送租约过期恢复。
+- 历史消息与重复消息的消费幂等性。
+- 根据执行版本领取任务时的并发竞争。
+- QUEUED 任务缺失消息补偿。
+- 异常消息巡检与受控重投。
+- 本地 RocketMQ 正常业务链路。
+- Broker 停机后的异常消息处理及人工恢复。
+
+核心自动化测试及上述真实 MQ 场景已完成本地验证。
+
+部分依赖真实账号、预存媒体文件和对象存储数据的旧测试，
+作为按需执行的冒烟测试保留。
+
+目前尚未完成多实例部署、集群级故障转移、
+生产环境压力测试及全面的外部依赖故障验证。
+
+#### 7.9 设计总结
+
+V2.2 的核心目标是增加可靠的消息驱动任务调度，
+而不是替换 V2.1 已有的可靠业务执行机制。
+
+本次版本主要解决：
+
+- 数据库业务事务与消息记录的一致性。
+- 消息发送异常及发送结果未知后的恢复。
+- 重复投递与历史消息的业务幂等处理。
+- 数据库调度与消息队列调度的兼容。
+- 等待任务缺失消息及异常调度消息的治理。
+
+当前系统以单应用实例和单 Broker 部署为主要验证场景。
+
+由于采用有限自动重试与人工异常治理机制，
+不能将当前实现描述为无条件保证消息最终送达、
+Exactly Once 或完整的生产级高可用架构。
+
+### 8. 当前方案的局限性
 
 **1. 本地执行登记机制仅支持单 JVM**
 
@@ -980,11 +1388,13 @@ V2.1 在此基础上进一步解决阶段级恢复、重复计算、
 
 目前尚未完成真实多实例部署验证，不能将当前方案描述为已经具备完整的集群级恢复能力。
 
-**5. MySQL 轮询存在扩展成本**
+**5. 消息调度仍然存在数据库访问开销**
 
-随着任务数量增加，定时扫描可能带来额外数据库查询开销。
+V2.2 通过 RocketMQ 实现任务派发，但 Outbox Publisher、
+租约恢复和异常补偿仍然需要访问数据库。
 
-后续是否引入消息队列，需要结合实际任务规模、吞吐量和数据库负载进行评估，而不是提前增加中间件。
+当前数据库轮询开销并未完全消除，
+尚未通过压力测试量化两种调度模式的吞吐量和数据库负载差异。
 
 **6. 对象存储与数据库之间不存在统一事务**
 
@@ -998,7 +1408,13 @@ V2.1 在此基础上进一步解决阶段级恢复、重复计算、
 当前主要依赖对象大小及 SHA-256 元数据进行一致性校验，
 尚未实现对对象实际内容的定期重新计算与完整性审计。
 
-**8. 尚未完成测试环境的统一隔离**
+**8. 测试环境及外部依赖隔离仍需完善**
 
-部分集成测试仍使用本地开发数据库，
-后续应统一测试数据源及外部服务隔离策略。
+项目已引入独立 MySQL 回归测试数据库，
+并结合 Mockito 与数据库集成测试验证核心业务逻辑。
+
+部分真实外部服务测试仍依赖有效凭据、
+本地媒体文件或预先准备的业务数据。
+
+后续需要进一步完善自动化测试数据构造、
+外部服务隔离以及 CI 测试环境。

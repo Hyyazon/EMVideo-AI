@@ -264,4 +264,161 @@ class AnalysisTaskClaimTest {
 
     private record ClaimState(int status, int executionVersion, LocalDateTime startTime) {
     }
+
+    @Test
+    void shouldClaimTaskWithExpectedVersion() {
+
+        AnalysisTask task =
+                transactionService.claimAndLoadByVersion(taskId, 0);
+
+        assertNotNull(task);
+
+        assertEquals(
+                AnalysisTaskStatus.RUNNING.getCode(),
+                task.getStatus()
+        );
+
+        assertEquals(1, task.getExecutionVersion());
+
+        AnalysisTask actual =
+                analysisTaskMapper.selectById(taskId);
+
+        assertEquals(
+                AnalysisTaskStatus.RUNNING.getCode(),
+                actual.getStatus()
+        );
+
+        assertEquals(1, actual.getExecutionVersion());
+        assertNotNull(actual.getStartTime());
+    }
+
+    @Test
+    void shouldRejectStaleMessageVersion() {
+
+        // 模拟任务已经进入下一轮等待执行状态
+        assertEquals(1, jdbcTemplate.update("""
+            UPDATE analysis_task
+            SET execution_version = 2
+            WHERE id = ?
+            """, taskId));
+
+        // 旧版本消息尝试抢占
+        AnalysisTask stale =
+                transactionService.claimAndLoadByVersion(taskId, 1);
+
+        assertNull(stale);
+
+        // 确认任务状态没有被旧消息修改
+        AnalysisTask actual =
+                analysisTaskMapper.selectById(taskId);
+
+        assertEquals(
+                AnalysisTaskStatus.QUEUED.getCode(),
+                actual.getStatus()
+        );
+
+        assertEquals(2, actual.getExecutionVersion());
+
+        // 正确版本的消息仍然可以抢占
+        AnalysisTask claimed =
+                transactionService.claimAndLoadByVersion(taskId, 2);
+
+        assertNotNull(claimed);
+        assertEquals(3, claimed.getExecutionVersion());
+    }
+
+    @Test
+    void shouldRejectDuplicateMessageClaim() {
+
+        AnalysisTask first =
+                transactionService.claimAndLoadByVersion(taskId, 0);
+
+        AnalysisTask second =
+                transactionService.claimAndLoadByVersion(taskId, 0);
+
+        assertNotNull(first);
+        assertNull(second);
+
+        AnalysisTask actual =
+                analysisTaskMapper.selectById(taskId);
+
+        assertEquals(
+                AnalysisTaskStatus.RUNNING.getCode(),
+                actual.getStatus()
+        );
+
+        assertEquals(1, actual.getExecutionVersion());
+    }
+
+    @Test
+    void shouldAllowOnlyOneConcurrentVersionedClaim() throws Exception {
+
+        int threadCount = 10;
+
+        ExecutorService executor =
+                Executors.newFixedThreadPool(threadCount);
+
+        CyclicBarrier barrier =
+                new CyclicBarrier(threadCount);
+
+        List<Future<AnalysisTask>> futures =
+                new ArrayList<>();
+
+        try {
+
+            for (int i = 0; i < threadCount; i++) {
+
+                futures.add(executor.submit(() -> {
+
+                    // 等待所有线程到达屏障
+                    barrier.await(10, TimeUnit.SECONDS);
+
+                    // 同时竞争同一个任务
+                    AnalysisTask task =
+                            transactionService.claimAndLoadByVersion(taskId, 0);
+
+                    log.info("线程 {} 抢占结果：{}",
+                            Thread.currentThread().getName(),
+                            task != null);
+
+                    return task;
+                }));
+            }
+
+            int successCount = 0;
+
+            for (Future<AnalysisTask> future : futures) {
+
+                AnalysisTask task =
+                        future.get(30, TimeUnit.SECONDS);
+
+                if (task != null) {
+                    successCount++;
+
+                    assertEquals(1, task.getExecutionVersion());
+                }
+            }
+
+            // 只能有一个线程抢占成功
+            assertEquals(1, successCount);
+
+            // 再次检查数据库最终状态
+            AnalysisTask latest =
+                    analysisTaskMapper.selectById(taskId);
+
+            assertEquals(
+                    AnalysisTaskStatus.RUNNING.getCode(),
+                    latest.getStatus()
+            );
+
+            assertEquals(1, latest.getExecutionVersion());
+
+            log.info("最终抢占成功线程数：{}", successCount);
+
+        } finally {
+            executor.shutdownNow();
+            executor.awaitTermination(10, TimeUnit.SECONDS);
+        }
+    }
+
 }
