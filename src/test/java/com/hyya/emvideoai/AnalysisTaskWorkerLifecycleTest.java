@@ -40,7 +40,7 @@ class AnalysisTaskWorkerLifecycleTest {
     private MediaProcessingService mediaProcessingService;
 
     @Mock
-    private ASRService asrService;
+    private SegmentedASRService segmentedASRService;
 
     @Mock
     private LLMService llmService;
@@ -161,7 +161,7 @@ class AnalysisTaskWorkerLifecycleTest {
 
         // 不应继续调用耗时的外部服务
         verifyNoInteractions(mediaProcessingService);
-        verifyNoInteractions(asrService);
+        verifyNoInteractions(segmentedASRService);
         verifyNoInteractions(llmService);
         verifyNoInteractions(objectStorageService);
 
@@ -204,7 +204,7 @@ class AnalysisTaskWorkerLifecycleTest {
         // 不应该继续查询阶段或调用外部服务
         verifyNoInteractions(analysisTaskStageMapper);
         verifyNoInteractions(mediaProcessingService);
-        verifyNoInteractions(asrService);
+        verifyNoInteractions(segmentedASRService);
         verifyNoInteractions(llmService);
 
         verify(executionRegistry).unregister(TASK_ID);
@@ -391,7 +391,7 @@ class AnalysisTaskWorkerLifecycleTest {
         assertEquals(TaskDispatchResult.OBSOLETE, result);
 
         verifyNoInteractions(mediaMapper);
-        verifyNoInteractions(asrService);
+        verifyNoInteractions(segmentedASRService);
         verifyNoInteractions(llmService);
 
         verify(executionRegistry).unregister(TASK_ID);

@@ -45,7 +45,7 @@ class AnalysisTaskWorkerExecutionLostTest {
     private MediaProcessingService mediaProcessingService;
 
     @Mock
-    private ASRService asrService;
+    private SegmentedASRService segmentedASRService;
 
     @Mock
     private LLMService llmService;

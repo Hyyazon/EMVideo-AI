@@ -7,6 +7,8 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.hyya.emvideoai.config.MinioProperties;
 import com.hyya.emvideoai.config.SiliconFlowProperties;
 import com.hyya.emvideoai.domain.dto.StorageObjectInfo;
+import com.hyya.emvideoai.domain.dto.TranscriptDocument;
+import com.hyya.emvideoai.domain.dto.TranscriptSegment;
 import com.hyya.emvideoai.domain.dto.VideoSummary;
 import com.hyya.emvideoai.domain.pojo.AnalysisTask;
 import com.hyya.emvideoai.domain.pojo.AnalysisTaskStageRecord;
@@ -17,10 +19,7 @@ import com.hyya.emvideoai.exception.TaskExecutionLostException;
 import com.hyya.emvideoai.mapper.AnalysisTaskMapper;
 import com.hyya.emvideoai.mapper.AnalysisTaskStageMapper;
 import com.hyya.emvideoai.mapper.MediaMapper;
-import com.hyya.emvideoai.service.ASRService;
-import com.hyya.emvideoai.service.LLMService;
-import com.hyya.emvideoai.service.MediaProcessingService;
-import com.hyya.emvideoai.service.ObjectStorageService;
+import com.hyya.emvideoai.service.*;
 import com.hyya.emvideoai.support.AnalysisTaskExecutionRegistry;
 import com.hyya.emvideoai.support.AnalysisTaskTransactionService;
 import io.minio.MinioClient;
@@ -60,7 +59,7 @@ public class AnalysisTaskWorker {
 
     private final MediaProcessingService mediaProcessingService;
 
-    private final ASRService asrService;
+    private final SegmentedASRService segmentedASRService;
 
     private final LLMService llmService;
 
@@ -79,6 +78,8 @@ public class AnalysisTaskWorker {
     private final MinioProperties properties;
 
     private final SiliconFlowProperties siliconFlowProperties;
+
+    private static final int ASR_SEGMENT_SECONDS = 30;
 
     /**
      * 执行分析任务
@@ -921,7 +922,9 @@ public class AnalysisTaskWorker {
                 "provider", "siliconFlow",
                 "baseUrl", siliconFlowProperties.getBaseUrl(),
                 "asrModel", siliconFlowProperties.getAsrModel(),
-                "pipelineVersion", "asr-v1"
+                "pipelineVersion", "asr-v2",
+                "schemaVersion", String.valueOf(TranscriptDocument.CURRENT_SCHEMA_VERSION),
+                "segmentSeconds", String.valueOf(ASR_SEGMENT_SECONDS)
         ));
 
         // 检查历史结果能否复用
@@ -992,30 +995,65 @@ public class AnalysisTaskWorker {
         }
 
         Path tempFile = null;
-        Path tempTxt = null;
+        Path tempJson = null;
         // 下载WAV文件
-        try(InputStream audioStream = objectStorageService.download(audioInfo.objectKey())) {
+
+        try {
 
             tempFile = Files.createTempFile("asr-", ".wav");
-            Files.copy(audioStream, tempFile, StandardCopyOption.REPLACE_EXISTING);
-            String transcript = asrService.transcribe(tempFile);
 
-            // 保存转录结果
-            if(transcript == null || transcript.isBlank()){
-                throw new BusinessException(ErrorCode.ASR_REQUEST_FAILED);
+            // 下载完成后立即关闭输入流
+            try (InputStream audioStream =
+                         objectStorageService.download(audioInfo.objectKey())) {
+
+                Files.copy(
+                        audioStream,
+                        tempFile,
+                        StandardCopyOption.REPLACE_EXISTING
+                );
             }
-            tempTxt = Files.createTempFile("asr-", ".txt");
-            Files.writeString(tempTxt, transcript, StandardCharsets.UTF_8);
+
+            // 调用分段ASR服务
+            List<TranscriptSegment> segments =
+                    segmentedASRService.transcribe(
+                            tempFile,
+                            ASR_SEGMENT_SECONDS
+                    );
+
+            // 创建结构化转录文档
+            TranscriptDocument document = new TranscriptDocument(
+                    TranscriptDocument.CURRENT_SCHEMA_VERSION,
+                    segments
+            );
+
+            if (!TranscriptDocument.isValid(document)) {
+                throw new BusinessException(ErrorCode.ASR_INVALID_RESPONSE);
+            }
+
+            // 创建临时JSON文件
+            tempJson = Files.createTempFile("asr-", ".json");
+
+            objectMapper.writeValue(
+                    tempJson.toFile(),
+                    document
+            );
 
             // 上传至MinIO
             String objectKey = String.format(
-                    "analysis/%d/asr/%d/%s.txt",
+                    "analysis/%d/asr/%d/%s.json",
                     task.getId(),
                     executionVersion,
                     attemptId
             );
+
             StorageObjectInfo storageObjectInfo =
-                    objectStorageService.uploadWithChecksum(objectKey, tempTxt, "text/plain; charset=UTF-8");
+                    objectStorageService.uploadWithChecksum(
+                            objectKey,
+                            tempJson,
+                            "application/json"
+                    );
+
+            // 完成ASR阶段
             analysisTaskTransactionService.completeAsrStage(
                     task.getId(),
                     executionVersion,
@@ -1023,6 +1061,7 @@ public class AnalysisTaskWorker {
                     inputFingerprint,
                     storageObjectInfo
             );
+
             return storageObjectInfo;
 
         } catch (TaskExecutionLostException e) {
@@ -1084,9 +1123,9 @@ public class AnalysisTaskWorker {
                     log.warn("临时文件清理失败", e);
                 }
             }
-            if (tempTxt != null) {
+            if (tempJson != null) {
                 try {
-                    Files.deleteIfExists(tempTxt);
+                    Files.deleteIfExists(tempJson);
                 } catch (IOException e) {
                     log.warn("临时文件清理失败", e);
                 }
@@ -1246,23 +1285,16 @@ public class AnalysisTaskWorker {
         // 执行LLM分析
         try {
 
-            String transcript;
+            // 1. 读取转录文本，兼容TXT和JSON
+            String transcript = readTranscriptText(transcriptInfo);
 
-            try (InputStream inputStream =
-                         objectStorageService.download(transcriptInfo.objectKey())) {
-
-                transcript = IOUtils.toString(
-                        inputStream,
-                        StandardCharsets.UTF_8
-                );
-            }
-
-            // 到这里，输入流已经关闭
-
+            // 2. 调用LLM进行分析
             VideoSummary summary = llmService.summarize(transcript);
 
+            // 3. 将摘要序列化为JSON
             String resultJson = objectMapper.writeValueAsString(summary);
 
+            // 4. 在同一个事务中完成LLM阶段和主任务
             analysisTaskTransactionService.completeLlmStage(
                     task.getId(),
                     executionVersion,
@@ -1271,6 +1303,7 @@ public class AnalysisTaskWorker {
                     resultJson
             );
 
+            // 5. 返回分析结果
             return summary;
 
         } catch (TaskExecutionLostException e) {
@@ -1310,6 +1343,70 @@ public class AnalysisTaskWorker {
             throw new RuntimeException("LLM阶段执行失败", e);
         }
 
+    }
+
+    /**
+     * 读取转录文本
+     * @param transcriptInfo 转录文本信息
+     * @return 转录文本内容
+     * @throws IOException 读取转录文本内容时发生IO异常
+     */
+    private String readTranscriptText(
+            StorageObjectInfo transcriptInfo
+    ) throws IOException {
+
+        String objectKey = transcriptInfo.objectKey();
+
+        // 校验产物格式
+        if (!objectKey.endsWith(".txt")
+                && !objectKey.endsWith(".json")) {
+
+            throw new BusinessException(
+                    ErrorCode.LLM_INVALID_INPUT
+            );
+        }
+
+        try (InputStream inputStream =
+                     objectStorageService.download(objectKey)) {
+
+            // 1. 兼容历史TXT产物
+            if (objectKey.endsWith(".txt")) {
+
+                String text = IOUtils.toString(
+                        inputStream,
+                        StandardCharsets.UTF_8
+                );
+
+                if (text.isBlank()) {
+                    throw new BusinessException(
+                            ErrorCode.LLM_INVALID_INPUT
+                    );
+                }
+
+                return text;
+            }
+
+            // 2. 读取新版JSON产物
+            TranscriptDocument document = objectMapper
+                    .readerFor(TranscriptDocument.class)
+                    .with(
+                            DeserializationFeature.FAIL_ON_MISSING_CREATOR_PROPERTIES,
+                            DeserializationFeature.FAIL_ON_NULL_CREATOR_PROPERTIES,
+                            DeserializationFeature.FAIL_ON_NULL_FOR_PRIMITIVES,
+                            DeserializationFeature.FAIL_ON_TRAILING_TOKENS
+                    )
+                    .readValue(inputStream);
+
+            // 3. 校验结构化转录文档
+            if (!TranscriptDocument.isValid(document)) {
+                throw new BusinessException(
+                        ErrorCode.LLM_INVALID_INPUT
+                );
+            }
+
+            // 4. 转换为LLM所需的纯文本
+            return document.toPlainText();
+        }
     }
 
 }

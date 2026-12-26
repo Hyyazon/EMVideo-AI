@@ -4,19 +4,20 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.hyya.emvideoai.config.MinioProperties;
 import com.hyya.emvideoai.config.SiliconFlowProperties;
 import com.hyya.emvideoai.domain.dto.StorageObjectInfo;
+import com.hyya.emvideoai.domain.dto.TranscriptDocument;
+import com.hyya.emvideoai.domain.dto.TranscriptSegment;
 import com.hyya.emvideoai.domain.dto.VideoSummary;
 import com.hyya.emvideoai.domain.pojo.AnalysisTask;
 import com.hyya.emvideoai.domain.pojo.AnalysisTaskStageRecord;
 import com.hyya.emvideoai.enums.AnalysisTaskStageCode;
 import com.hyya.emvideoai.enums.AnalysisTaskStageStatus;
+import com.hyya.emvideoai.enums.ErrorCode;
+import com.hyya.emvideoai.exception.BusinessException;
 import com.hyya.emvideoai.mapper.AnalysisTaskMapper;
 import com.hyya.emvideoai.mapper.AnalysisTaskStageMapper;
 import com.hyya.emvideoai.mapper.MediaMapper;
 import com.hyya.emvideoai.scheduler.AnalysisTaskWorker;
-import com.hyya.emvideoai.service.ASRService;
-import com.hyya.emvideoai.service.LLMService;
-import com.hyya.emvideoai.service.MediaProcessingService;
-import com.hyya.emvideoai.service.ObjectStorageService;
+import com.hyya.emvideoai.service.*;
 import com.hyya.emvideoai.support.AnalysisTaskExecutionRegistry;
 import com.hyya.emvideoai.support.AnalysisTaskTransactionService;
 
@@ -26,6 +27,8 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
@@ -58,7 +61,7 @@ class AnalysisTaskWorkerLlmStageTest {
     private MediaProcessingService mediaProcessingService;
 
     @Mock
-    private ASRService asrService;
+    private SegmentedASRService segmentedASRService;
 
     @Mock
     private LLMService llmService;
@@ -116,7 +119,7 @@ class AnalysisTaskWorkerLlmStageTest {
                 analysisTaskMapper,
                 mediaMapper,
                 mediaProcessingService,
-                asrService,
+                segmentedASRService,
                 llmService,
                 objectMapper,
                 analysisTaskTransactionService,
@@ -477,4 +480,251 @@ class AnalysisTaskWorkerLlmStageTest {
                 digest.digest(jsonBytes)
         );
     }
+
+    private AnalysisTask createRunningTask() {
+
+        AnalysisTask task = new AnalysisTask();
+
+        task.setId(TASK_ID);
+        task.setExecutionVersion(EXECUTION_VERSION);
+
+        return task;
+    }
+
+    private AnalysisTaskStageRecord createPendingLlmStage() {
+
+        AnalysisTaskStageRecord stageRecord =
+                new AnalysisTaskStageRecord();
+
+        stageRecord.setTaskId(TASK_ID);
+
+        stageRecord.setStageCode(
+                AnalysisTaskStageCode.LLM_ANALYSIS.getCode()
+        );
+
+        stageRecord.setStatus(
+                AnalysisTaskStageStatus.PENDING.getCode()
+        );
+
+        stageRecord.setExecutionVersion(EXECUTION_VERSION);
+
+        return stageRecord;
+    }
+
+    private void mockClaimLlmStage() {
+
+        when(analysisTaskStageMapper.claimStage(
+                eq(TASK_ID),
+                eq(AnalysisTaskStageCode.LLM_ANALYSIS.getCode()),
+                eq(EXECUTION_VERSION),
+                anyString()
+        )).thenReturn(1);
+    }
+
+    @Test
+    void shouldExecuteLlmWithStructuredTranscript() throws Exception {
+
+        // 1. 构造新版JSON产物
+        String objectKey = "analysis/100/asr/2/test.json";
+
+        TranscriptDocument document = new TranscriptDocument(
+                TranscriptDocument.CURRENT_SCHEMA_VERSION,
+                List.of(
+                        new TranscriptSegment(0, 0, 10000, "学习Java"),
+                        new TranscriptSegment(1, 10000, 20000, " "),
+                        new TranscriptSegment(2, 20000, 30000, "学习MySQL")
+                )
+        );
+
+        byte[] jsonBytes = objectMapper.writeValueAsBytes(document);
+
+        StorageObjectInfo transcriptInfo = new StorageObjectInfo(
+                objectKey,
+                TRANSCRIPT_SHA256,
+                jsonBytes.length
+        );
+
+        // 2. 模拟阶段抢占成功
+        mockClaimLlmStage();
+
+        // 3. 模拟下载JSON
+        when(objectStorageService.download(objectKey))
+                .thenReturn(new ByteArrayInputStream(jsonBytes));
+
+        // 4. 模拟LLM返回摘要
+        VideoSummary expectedSummary = new VideoSummary(
+                "数据库与Java学习",
+                List.of("Java", "MySQL"),
+                List.of("数据库基础")
+        );
+
+        String expectedTranscript = "学习Java\n学习MySQL";
+
+        when(llmService.summarize(expectedTranscript))
+                .thenReturn(expectedSummary);
+
+        // 5. 执行LLM阶段
+        VideoSummary actualSummary = ReflectionTestUtils.invokeMethod(
+                worker,
+                "executeLlmStage",
+                createRunningTask(),
+                transcriptInfo,
+                EXECUTION_VERSION,
+                createPendingLlmStage()
+        );
+
+        // 6. 验证结果
+        assertEquals(expectedSummary, actualSummary);
+
+        verify(llmService).summarize(expectedTranscript);
+
+        // 7. 捕获阶段执行attemptId
+        ArgumentCaptor<String> attemptIdCaptor =
+                ArgumentCaptor.forClass(String.class);
+
+        verify(analysisTaskStageMapper).claimStage(
+                eq(TASK_ID),
+                eq(AnalysisTaskStageCode.LLM_ANALYSIS.getCode()),
+                eq(EXECUTION_VERSION),
+                attemptIdCaptor.capture()
+        );
+
+        // 8. 验证摘要和事务提交
+        verify(analysisTaskTransactionService).completeLlmStage(
+                TASK_ID,
+                EXECUTION_VERSION,
+                attemptIdCaptor.getValue(),
+                expectedLlmFingerprint(
+                        TRANSCRIPT_SHA256, "video-summary-v1"
+                ),
+                objectMapper.writeValueAsString(expectedSummary)
+        );
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "{}",
+
+            "{\"schemaVersion\":999,\"segments\":[]}",
+
+            "{\"schemaVersion\":1,\"segments\":[]}",
+
+            """
+            {
+              "schemaVersion":1,
+              "segments":[
+                {
+                  "startMs":0,
+                  "endMs":10000,
+                  "text":"缺少index"
+                }
+              ]
+            }
+            """,
+
+            """
+            {
+              "schemaVersion":1,
+              "segments":[
+                {
+                  "index":0,
+                  "startMs":10000,
+                  "endMs":5000,
+                  "text":"时间不合法"
+                }
+              ]
+            }
+            """,
+
+            "invalid-json"
+    })
+    void shouldRejectInvalidStructuredTranscript(String json) {
+
+        String objectKey = "analysis/100/asr/2/invalid.json";
+
+        byte[] bytes = json.getBytes(StandardCharsets.UTF_8);
+
+        StorageObjectInfo transcriptInfo = new StorageObjectInfo(
+                objectKey,
+                TRANSCRIPT_SHA256,
+                bytes.length
+        );
+
+        mockClaimLlmStage();
+
+        when(objectStorageService.download(objectKey))
+                .thenReturn(new ByteArrayInputStream(bytes));
+
+        // 应当执行失败
+        assertThrows(
+                RuntimeException.class,
+                () -> ReflectionTestUtils.invokeMethod(
+                        worker,
+                        "executeLlmStage",
+                        createRunningTask(),
+                        transcriptInfo,
+                        EXECUTION_VERSION,
+                        createPendingLlmStage()
+                )
+        );
+
+        // 不允许调用真实LLM
+        verifyNoInteractions(llmService);
+
+        // 不允许标记阶段成功
+        verify(analysisTaskTransactionService, never())
+                .completeLlmStage(
+                        anyLong(),
+                        anyInt(),
+                        anyString(),
+                        anyString(),
+                        anyString()
+                );
+
+        // 必须处理阶段失败
+        verify(analysisTaskTransactionService)
+                .failStageExecution(
+                        eq(TASK_ID),
+                        eq(EXECUTION_VERSION),
+                        eq(AnalysisTaskStageCode.LLM_ANALYSIS),
+                        anyString(),
+                        anyInt(),
+                        anyString()
+                );
+    }
+
+    @Test
+    void shouldRejectUnsupportedTranscriptFormat() {
+
+        StorageObjectInfo transcriptInfo = new StorageObjectInfo(
+                "analysis/100/asr/2/test.xml",
+                TRANSCRIPT_SHA256,
+                100L
+        );
+
+        mockClaimLlmStage();
+
+        BusinessException exception = assertThrows(
+                BusinessException.class,
+                () -> ReflectionTestUtils.invokeMethod(
+                        worker,
+                        "executeLlmStage",
+                        createRunningTask(),
+                        transcriptInfo,
+                        EXECUTION_VERSION,
+                        createPendingLlmStage()
+                )
+        );
+
+        assertEquals(
+                ErrorCode.LLM_INVALID_INPUT,
+                exception.getErrorCode()
+        );
+
+        verifyNoInteractions(
+                objectStorageService,
+                llmService
+        );
+    }
+
 }
