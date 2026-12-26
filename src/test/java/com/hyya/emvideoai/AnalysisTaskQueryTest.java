@@ -7,19 +7,29 @@ import com.hyya.emvideoai.config.SchedulingConfig;
 import com.hyya.emvideoai.config.SiliconFlowProperties;
 import com.hyya.emvideoai.domain.dto.AnalysisTaskPageQueryDTO;
 import com.hyya.emvideoai.domain.pojo.AnalysisTask;
+import com.hyya.emvideoai.domain.pojo.AnalysisTaskStageRecord;
 import com.hyya.emvideoai.domain.pojo.Media;
 import com.hyya.emvideoai.domain.vo.AnalysisTaskListVO;
 import com.hyya.emvideoai.domain.vo.AnalysisTaskVO;
+import com.hyya.emvideoai.enums.AnalysisTaskStageCode;
+import com.hyya.emvideoai.enums.AnalysisTaskStageStatus;
+import com.hyya.emvideoai.enums.AnalysisTaskStatus;
 import com.hyya.emvideoai.enums.ErrorCode;
 import com.hyya.emvideoai.exception.BusinessException;
 import com.hyya.emvideoai.mapper.AnalysisTaskMapper;
+import com.hyya.emvideoai.mapper.AnalysisTaskStageMapper;
 import com.hyya.emvideoai.mapper.MediaMapper;
 import com.hyya.emvideoai.scheduler.AnalysisTaskRecoveryRunner;
 import com.hyya.emvideoai.service.AnalysisTaskService;
 import com.hyya.emvideoai.service.impl.AnalysisTaskServiceImpl;
+import com.hyya.emvideoai.support.TranscriptArtifactReader;
 import com.hyya.emvideoai.utils.SecurityUtils;
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.Mockito;
 import org.mybatis.spring.annotation.MapperScan;
 import org.mockito.MockedStatic;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -27,6 +37,7 @@ import org.springframework.boot.autoconfigure.EnableAutoConfiguration;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.context.TestComponent;
 import org.springframework.context.ApplicationContext;
+import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Import;
 import org.springframework.scheduling.annotation.ScheduledAnnotationBeanPostProcessor;
@@ -35,6 +46,7 @@ import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 
 import javax.sql.DataSource;
+import java.io.IOException;
 import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.SQLException;
@@ -45,7 +57,8 @@ import java.util.List;
 import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.*;
-import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.*;
+
 import com.hyya.emvideoai.support.AnalysisTaskOutboxService;
 
 @SpringBootTest(
@@ -68,6 +81,13 @@ class AnalysisTaskQueryTest {
             AnalysisTaskOutboxService.class
     })
     static class QueryTestConfiguration {
+
+        @Bean
+        TranscriptArtifactReader transcriptArtifactReader() {
+
+            return Mockito.mock(TranscriptArtifactReader.class);
+        }
+
     }
 
     @Autowired
@@ -84,6 +104,18 @@ class AnalysisTaskQueryTest {
 
     @Autowired
     private DataSource dataSource;
+
+    @Autowired
+    private AnalysisTaskStageMapper analysisTaskStageMapper;
+
+    @Autowired
+    private TranscriptArtifactReader transcriptArtifactReader;
+
+    @BeforeEach
+    void resetTranscriptReader() {
+
+        reset(transcriptArtifactReader);
+    }
 
     private static final Long USER_ID = 900000001L;
 
@@ -530,6 +562,295 @@ class AnalysisTaskQueryTest {
             assertEquals(List.of(third.getId()),
                     secondPage.getRecords().stream().map(AnalysisTaskListVO::getId).toList());
         }
+    }
+
+    private AnalysisTaskStageRecord createAsrStage(
+            AnalysisTask task,
+            int executionVersion,
+            String objectKey
+    ) {
+
+        AnalysisTaskStageRecord stage =
+                new AnalysisTaskStageRecord();
+
+        stage.setTaskId(task.getId());
+
+        stage.setStageCode(
+                AnalysisTaskStageCode.ASR.getCode()
+        );
+
+        stage.setStatus(
+                AnalysisTaskStageStatus.SUCCESS.getCode()
+        );
+
+        stage.setExecutionVersion(executionVersion);
+        stage.setAttemptCount(1);
+        stage.setAttemptId(UUID.randomUUID().toString());
+
+        stage.setInputFingerprint("a".repeat(64));
+
+        stage.setOutputObjectKey(objectKey);
+        stage.setOutputSha256("b".repeat(64));
+        stage.setOutputSize(200L);
+
+        assertEquals(1, analysisTaskStageMapper.insert(stage));
+
+        return stage;
+    }
+
+    private AnalysisTaskVO getDetailAsUser(
+            Long taskId,
+            Long userId
+    ) {
+
+        try (MockedStatic<SecurityUtils> mocked =
+                     mockStatic(SecurityUtils.class)) {
+
+            mocked.when(SecurityUtils::getCurrentUserId)
+                    .thenReturn(userId);
+
+            return analysisTaskService.getTaskDetail(taskId);
+        }
+    }
+
+    @Test
+    void shouldReturnLegacyDatabaseTranscript() {
+
+        Media media = createMedia(USER_ID, 1);
+
+        AnalysisTask task = createTask(
+                media,
+                AnalysisTaskStatus.SUCCESS.getCode()
+        );
+
+        AnalysisTaskVO vo = getDetailAsUser(
+                task.getId(),
+                USER_ID
+        );
+
+        assertEquals(task.getTranscript(), vo.getTranscript());
+
+        assertNotNull(vo.getResult());
+
+        verifyNoInteractions(transcriptArtifactReader);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {".txt", ".json"})
+    void shouldReturnTranscriptFromArtifact(String extension)
+            throws IOException {
+
+        Media media = createMedia(USER_ID, 1);
+
+        AnalysisTask task = createTask(
+                media,
+                AnalysisTaskStatus.SUCCESS.getCode()
+        );
+
+        task.setExecutionVersion(3);
+        task.setTranscript("旧数据库文本");
+
+        analysisTaskMapper.updateById(task);
+
+        String objectKey = "analysis/"
+                + task.getId()
+                + "/asr/1/test"
+                + extension;
+
+        // ASR阶段使用历史执行版本1
+        createAsrStage(task, 1, objectKey);
+
+        when(transcriptArtifactReader.readPlainText(objectKey))
+                .thenReturn("MinIO中的转录文本");
+
+        AnalysisTaskVO vo = getDetailAsUser(
+                task.getId(),
+                USER_ID
+        );
+
+        assertEquals(
+                "MinIO中的转录文本",
+                vo.getTranscript()
+        );
+
+        assertNotNull(vo.getResult());
+
+        verify(transcriptArtifactReader)
+                .readPlainText(objectKey);
+    }
+
+    @Test
+    void shouldNotLoadTranscriptWhenTaskIsRunning() {
+
+        Media media = createMedia(USER_ID, 1);
+
+        AnalysisTask task = createTask(
+                media,
+                AnalysisTaskStatus.RUNNING.getCode()
+        );
+
+        task.setExecutionVersion(2);
+        task.setTranscript("历史转录文本");
+
+        analysisTaskMapper.updateById(task);
+
+        createAsrStage(
+                task,
+                1,
+                "analysis/" + task.getId() + "/asr/1/test.json"
+        );
+
+        AnalysisTaskVO vo = getDetailAsUser(
+                task.getId(),
+                USER_ID
+        );
+
+        assertNull(vo.getTranscript());
+
+        verifyNoInteractions(transcriptArtifactReader);
+    }
+
+    @Test
+    void shouldRejectInvalidAsrStageStatus() {
+
+        Media media = createMedia(USER_ID, 1);
+
+        AnalysisTask task = createTask(
+                media,
+                AnalysisTaskStatus.SUCCESS.getCode()
+        );
+
+        task.setExecutionVersion(2);
+
+        analysisTaskMapper.updateById(task);
+
+        AnalysisTaskStageRecord stage = createAsrStage(
+                task,
+                1,
+                "analysis/" + task.getId() + "/asr/1/test.json"
+        );
+
+        stage.setStatus(
+                AnalysisTaskStageStatus.FAILED.getCode()
+        );
+
+        analysisTaskStageMapper.updateById(stage);
+
+        BusinessException exception = assertThrows(
+                BusinessException.class,
+                () -> getDetailAsUser(task.getId(), USER_ID)
+        );
+
+        assertEquals(
+                ErrorCode.INTERNAL_SERVER_ERROR,
+                exception.getErrorCode()
+        );
+
+        verifyNoInteractions(transcriptArtifactReader);
+    }
+
+    @Test
+    void shouldRejectFutureAsrExecutionVersion() {
+
+        Media media = createMedia(USER_ID, 1);
+
+        AnalysisTask task = createTask(
+                media,
+                AnalysisTaskStatus.SUCCESS.getCode()
+        );
+
+        task.setExecutionVersion(2);
+
+        analysisTaskMapper.updateById(task);
+
+        // 阶段执行版本竟然大于主任务执行版本
+        createAsrStage(
+                task,
+                3,
+                "analysis/" + task.getId() + "/asr/3/test.json"
+        );
+
+        BusinessException exception = assertThrows(
+                BusinessException.class,
+                () -> getDetailAsUser(task.getId(), USER_ID)
+        );
+
+        assertEquals(
+                ErrorCode.INTERNAL_SERVER_ERROR,
+                exception.getErrorCode()
+        );
+
+        verifyNoInteractions(transcriptArtifactReader);
+    }
+
+    @Test
+    void shouldNotFallbackWhenArtifactReadFails()
+            throws IOException {
+
+        Media media = createMedia(USER_ID, 1);
+
+        AnalysisTask task = createTask(
+                media,
+                AnalysisTaskStatus.SUCCESS.getCode()
+        );
+
+        task.setExecutionVersion(2);
+        task.setTranscript("已经过期的历史文本");
+
+        analysisTaskMapper.updateById(task);
+
+        String objectKey = "analysis/"
+                + task.getId()
+                + "/asr/1/test.json";
+
+        createAsrStage(task, 1, objectKey);
+
+        when(transcriptArtifactReader.readPlainText(objectKey))
+                .thenThrow(new IOException("模拟读取失败"));
+
+        BusinessException exception = assertThrows(
+                BusinessException.class,
+                () -> getDetailAsUser(task.getId(), USER_ID)
+        );
+
+        assertEquals(
+                ErrorCode.STORAGE_ERROR,
+                exception.getErrorCode()
+        );
+    }
+
+    @Test
+    void shouldNotReadArtifactBelongingToAnotherUser() {
+
+        Media media = createMedia(OTHER_USER_ID, 1);
+
+        AnalysisTask task = createTask(
+                media,
+                AnalysisTaskStatus.SUCCESS.getCode()
+        );
+
+        task.setExecutionVersion(2);
+
+        analysisTaskMapper.updateById(task);
+
+        createAsrStage(
+                task,
+                1,
+                "analysis/" + task.getId() + "/asr/1/test.json"
+        );
+
+        // 当前登录用户是USER_ID，而不是OTHER_USER_ID
+        BusinessException exception = assertThrows(
+                BusinessException.class,
+                () -> getDetailAsUser(task.getId(), USER_ID)
+        );
+
+        assertEquals(
+                ErrorCode.RESOURCE_NOT_FOUND,
+                exception.getErrorCode()
+        );
+
+        verifyNoInteractions(transcriptArtifactReader);
     }
 
 }

@@ -21,6 +21,7 @@ import com.hyya.emvideoai.service.*;
 import com.hyya.emvideoai.support.AnalysisTaskExecutionRegistry;
 import com.hyya.emvideoai.support.AnalysisTaskTransactionService;
 
+import com.hyya.emvideoai.support.TranscriptArtifactReader;
 import io.minio.MinioClient;
 
 import org.junit.jupiter.api.BeforeEach;
@@ -128,8 +129,13 @@ class AnalysisTaskWorkerLlmStageTest {
                 analysisTaskStageMapper,
                 minioClient,
                 minioProperties,
-                siliconFlowProperties
+                siliconFlowProperties,
+                new TranscriptArtifactReader(
+                        objectStorageService,
+                        objectMapper
+                )
         );
+
     }
 
 

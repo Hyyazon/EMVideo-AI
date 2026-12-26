@@ -16,6 +16,7 @@ import com.hyya.emvideoai.scheduler.AnalysisTaskWorker;
 import com.hyya.emvideoai.service.*;
 import com.hyya.emvideoai.support.AnalysisTaskExecutionRegistry;
 import com.hyya.emvideoai.support.AnalysisTaskTransactionService;
+import com.hyya.emvideoai.support.TranscriptArtifactReader;
 import io.minio.MinioClient;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -74,9 +75,6 @@ class AnalysisTaskWorkerExecutionLostTest {
     @Mock
     private SiliconFlowProperties siliconFlowProperties;
 
-    @InjectMocks
-    private AnalysisTaskWorker worker;
-
     private static final Long TASK_ID = 100L;
 
     private static final Integer EXECUTION_VERSION = 3;
@@ -95,6 +93,8 @@ class AnalysisTaskWorkerExecutionLostTest {
     private AnalysisTaskStageRecord stageRecord;
 
     private StorageObjectInfo transcriptInfo;
+
+    private AnalysisTaskWorker worker;
 
     @BeforeEach
     void setUp() {
@@ -118,6 +118,26 @@ class AnalysisTaskWorkerExecutionLostTest {
                 OBJECT_KEY,
                 "a".repeat(64),
                 128L
+        );
+
+        worker = new AnalysisTaskWorker(
+                analysisTaskMapper,
+                mediaMapper,
+                mediaProcessingService,
+                segmentedASRService,
+                llmService,
+                objectMapper,
+                analysisTaskTransactionService,
+                executionRegistry,
+                objectStorageService,
+                analysisTaskStageMapper,
+                minioClient,
+                properties,
+                siliconFlowProperties,
+                new TranscriptArtifactReader(
+                        objectStorageService,
+                        objectMapper
+                )
         );
 
         when(siliconFlowProperties.getBaseUrl())

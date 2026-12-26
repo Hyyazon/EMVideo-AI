@@ -24,6 +24,7 @@ import com.hyya.emvideoai.mapper.AnalysisTaskStageMapper;
 import com.hyya.emvideoai.mapper.MediaMapper;
 import com.hyya.emvideoai.service.AnalysisTaskService;
 import com.hyya.emvideoai.support.AnalysisTaskOutboxService;
+import com.hyya.emvideoai.support.TranscriptArtifactReader;
 import com.hyya.emvideoai.utils.SecurityUtils;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -32,6 +33,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
@@ -54,6 +56,8 @@ public class AnalysisTaskServiceImpl implements AnalysisTaskService {
     private final AnalysisTaskStageMapper analysisTaskStageMapper;
 
     private final AnalysisTaskOutboxService analysisTaskOutboxService;
+
+    private final TranscriptArtifactReader transcriptArtifactReader;
 
     /**
      * 提交任务
@@ -321,6 +325,9 @@ public class AnalysisTaskServiceImpl implements AnalysisTaskService {
         // 7. 处理 resultJson 反序列化
         vo.setResult(parseResult(task));
 
+        // 7. 处理 transcript
+        vo.setTranscript(loadTaskTranscript(task));
+
         // 8. 返回 VO
         return vo;
     }
@@ -441,6 +448,107 @@ public class AnalysisTaskServiceImpl implements AnalysisTaskService {
                 && task.getRetryCount() < maxRetryCount
                 && Objects.equals(task.getMediaStatus(), MediaStatus.AVAILABLE.getCode())
                 && Boolean.FALSE.equals(task.getHasActiveTask());
+    }
+
+    private String loadTaskTranscript(
+            AnalysisTask task
+    ) {
+
+        // 判断主任务状态
+        if (!Objects.equals(
+                task.getStatus(),
+                AnalysisTaskStatus.SUCCESS.getCode()
+        )) {
+            return null;
+        }
+
+        // 查询ASR阶段
+        AnalysisTaskStageRecord asrStage =
+                analysisTaskStageMapper.selectByTaskIdAndStageCode(
+                        task.getId(),
+                        AnalysisTaskStageCode.ASR.getCode()
+                );
+
+        // 兼容历史任务
+        if (asrStage == null) {
+
+            String transcript = task.getTranscript();
+
+            return transcript == null || transcript.isBlank()
+                    ? null
+                    : transcript;
+        }
+
+        // 校验ASR阶段状态
+        if (!Objects.equals(
+                asrStage.getStatus(),
+                AnalysisTaskStageStatus.SUCCESS.getCode()
+        )) {
+
+            log.error(
+                    "成功任务的ASR阶段状态异常，taskId={}, stageStatus={}",
+                    task.getId(),
+                    asrStage.getStatus()
+            );
+
+            throw new BusinessException(
+                    ErrorCode.INTERNAL_SERVER_ERROR
+            );
+        }
+
+        // 校验执行版本，ASR 阶段版本不为空、为正数，并且不能大于当前主任务版本
+        Integer stageVersion = asrStage.getExecutionVersion();
+
+        Integer taskVersion = task.getExecutionVersion();
+
+        if (stageVersion == null
+                || taskVersion == null
+                || stageVersion <= 0
+                || stageVersion > taskVersion) {
+
+            log.error(
+                    "ASR阶段执行版本异常，taskId={}, taskVersion={}, stageVersion={}",
+                    task.getId(),
+                    taskVersion,
+                    stageVersion
+            );
+
+            throw new BusinessException(
+                    ErrorCode.INTERNAL_SERVER_ERROR
+            );
+        }
+
+        // 检查产物路径
+        String objectKey = asrStage.getOutputObjectKey();
+
+        if (objectKey == null || objectKey.isBlank()) {
+
+            log.error(
+                    "成功的ASR阶段缺少转录产物，taskId={}",
+                    task.getId()
+            );
+
+            throw new BusinessException(ErrorCode.STORAGE_ERROR);
+        }
+
+        // 读取转录产物
+        try {
+
+            return transcriptArtifactReader.readPlainText(
+                    asrStage.getOutputObjectKey()
+            );
+
+        } catch (IOException | IllegalArgumentException e) {
+
+            log.error(
+                    "读取任务转录产物失败，taskId={}",
+                    task.getId(),
+                    e
+            );
+
+            throw new BusinessException(ErrorCode.STORAGE_ERROR);
+        }
+
     }
 
 

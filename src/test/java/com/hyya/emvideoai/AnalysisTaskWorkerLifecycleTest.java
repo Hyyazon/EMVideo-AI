@@ -13,6 +13,7 @@ import com.hyya.emvideoai.scheduler.AnalysisTaskWorker;
 import com.hyya.emvideoai.service.*;
 import com.hyya.emvideoai.support.AnalysisTaskExecutionRegistry;
 import com.hyya.emvideoai.support.AnalysisTaskTransactionService;
+import com.hyya.emvideoai.support.TranscriptArtifactReader;
 import io.minio.MinioClient;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -47,6 +48,9 @@ class AnalysisTaskWorkerLifecycleTest {
 
     @Mock
     private ObjectMapper objectMapper;
+
+    @Mock
+    private TranscriptArtifactReader transcriptArtifactReader;
 
     @Mock
     private AnalysisTaskTransactionService analysisTaskTransactionService;

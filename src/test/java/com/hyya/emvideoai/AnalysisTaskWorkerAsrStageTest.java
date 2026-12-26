@@ -17,6 +17,7 @@ import com.hyya.emvideoai.scheduler.AnalysisTaskWorker;
 import com.hyya.emvideoai.service.*;
 import com.hyya.emvideoai.support.AnalysisTaskExecutionRegistry;
 import com.hyya.emvideoai.support.AnalysisTaskTransactionService;
+import com.hyya.emvideoai.support.TranscriptArtifactReader;
 import io.minio.MinioClient;
 import io.minio.StatObjectArgs;
 import io.minio.StatObjectResponse;
@@ -51,6 +52,9 @@ class AnalysisTaskWorkerAsrStageTest {
 
     @Mock
     private MediaMapper mediaMapper;
+
+    @Mock
+    private TranscriptArtifactReader transcriptArtifactReader;
 
     @Mock
     private MediaProcessingService mediaProcessingService;

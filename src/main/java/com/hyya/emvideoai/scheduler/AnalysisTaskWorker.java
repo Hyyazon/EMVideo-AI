@@ -22,6 +22,7 @@ import com.hyya.emvideoai.mapper.MediaMapper;
 import com.hyya.emvideoai.service.*;
 import com.hyya.emvideoai.support.AnalysisTaskExecutionRegistry;
 import com.hyya.emvideoai.support.AnalysisTaskTransactionService;
+import com.hyya.emvideoai.support.TranscriptArtifactReader;
 import io.minio.MinioClient;
 import io.minio.StatObjectArgs;
 import io.minio.StatObjectResponse;
@@ -78,6 +79,8 @@ public class AnalysisTaskWorker {
     private final MinioProperties properties;
 
     private final SiliconFlowProperties siliconFlowProperties;
+
+    private final TranscriptArtifactReader transcriptArtifactReader;
 
     private static final int ASR_SEGMENT_SECONDS = 30;
 
@@ -1355,58 +1358,19 @@ public class AnalysisTaskWorker {
             StorageObjectInfo transcriptInfo
     ) throws IOException {
 
-        String objectKey = transcriptInfo.objectKey();
+        try {
 
-        // 校验产物格式
-        if (!objectKey.endsWith(".txt")
-                && !objectKey.endsWith(".json")) {
+            return transcriptArtifactReader.readPlainText(
+                    transcriptInfo.objectKey()
+            );
+
+        } catch (IllegalArgumentException e) {
 
             throw new BusinessException(
                     ErrorCode.LLM_INVALID_INPUT
             );
         }
 
-        try (InputStream inputStream =
-                     objectStorageService.download(objectKey)) {
-
-            // 1. 兼容历史TXT产物
-            if (objectKey.endsWith(".txt")) {
-
-                String text = IOUtils.toString(
-                        inputStream,
-                        StandardCharsets.UTF_8
-                );
-
-                if (text.isBlank()) {
-                    throw new BusinessException(
-                            ErrorCode.LLM_INVALID_INPUT
-                    );
-                }
-
-                return text;
-            }
-
-            // 2. 读取新版JSON产物
-            TranscriptDocument document = objectMapper
-                    .readerFor(TranscriptDocument.class)
-                    .with(
-                            DeserializationFeature.FAIL_ON_MISSING_CREATOR_PROPERTIES,
-                            DeserializationFeature.FAIL_ON_NULL_CREATOR_PROPERTIES,
-                            DeserializationFeature.FAIL_ON_NULL_FOR_PRIMITIVES,
-                            DeserializationFeature.FAIL_ON_TRAILING_TOKENS
-                    )
-                    .readValue(inputStream);
-
-            // 3. 校验结构化转录文档
-            if (!TranscriptDocument.isValid(document)) {
-                throw new BusinessException(
-                        ErrorCode.LLM_INVALID_INPUT
-                );
-            }
-
-            // 4. 转换为LLM所需的纯文本
-            return document.toPlainText();
-        }
     }
 
 }
