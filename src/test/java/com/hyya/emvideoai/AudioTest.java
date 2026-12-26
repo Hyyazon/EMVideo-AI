@@ -4,6 +4,7 @@ import com.hyya.emvideoai.infrastructure.media.FFmpegService;
 import com.hyya.emvideoai.infrastructure.process.ProcessExecutor;
 import com.hyya.emvideoai.service.MediaProcessingService;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 
@@ -20,6 +21,10 @@ public class AudioTest {
     private MediaProcessingService mediaProcessingService;
 
     @Test
+    @EnabledIfSystemProperty(
+            named = "emvideo.manual-smoke",
+            matches = "true"
+    )
     void testExtractAudio() throws IOException {
 
         ProcessExecutor processExecutor =
@@ -56,6 +61,10 @@ public class AudioTest {
     }
 
     @Test
+    @EnabledIfSystemProperty(
+            named = "emvideo.manual-smoke",
+            matches = "true"
+    )
     void testExtractAudioFromMinIO(){
         mediaProcessingService.prepareAudio(
                 "videos/4/3b0d7aab-c535-4342-a529-3751df238515.mp4",

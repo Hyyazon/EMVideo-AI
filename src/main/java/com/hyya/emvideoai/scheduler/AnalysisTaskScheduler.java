@@ -7,6 +7,7 @@ import com.hyya.emvideoai.mapper.AnalysisTaskMapper;
 import com.hyya.emvideoai.support.AnalysisSchedulerState;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.core.task.TaskRejectedException;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor;
@@ -17,6 +18,12 @@ import java.util.List;
 // 调度器只负责三件事：判断线程池容量、查询等待任务、提交任务给工作线程
 @Slf4j
 @Component
+@ConditionalOnProperty(
+        prefix = "app.task",
+        name = "dispatch-mode",
+        havingValue = "database",
+        matchIfMissing = true
+)
 public class AnalysisTaskScheduler {
 
     public static final int SCHEDULER_INTERVAL = 1000;

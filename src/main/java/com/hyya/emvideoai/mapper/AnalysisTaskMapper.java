@@ -442,4 +442,62 @@ public interface AnalysisTaskMapper extends BaseMapper<AnalysisTask> {
             @Param("query") AnalysisTaskPageQueryDTO query
     );
 
+    /**
+     * 查询并锁定启动时可以恢复的任务
+     */
+    @Select("""
+    SELECT id, execution_version
+    FROM analysis_task
+    WHERE status = 1
+      AND recovery_count < #{maxRecoveryCount}
+    ORDER BY id
+    FOR UPDATE
+    """)
+    List<AnalysisTask> selectRecoverableInterruptedTasks(
+            @Param("maxRecoveryCount") int maxRecoveryCount
+    );
+
+    /**
+     * 恢复指定的中断任务
+     */
+    @Update("""
+    UPDATE analysis_task
+    SET status = 0,
+        stage = 0,
+        recovery_count = recovery_count + 1,
+        result_json = NULL,
+        error_code = NULL,
+        error_message = NULL,
+        start_time = NULL,
+        finish_time = NULL
+    WHERE id = #{taskId}
+      AND status = 1
+      AND execution_version = #{executionVersion}
+      AND recovery_count < #{maxRecoveryCount}
+    """)
+    int recoverInterruptedTask(
+            @Param("taskId") Long taskId,
+            @Param("executionVersion") Integer executionVersion,
+            @Param("maxRecoveryCount") int maxRecoveryCount
+    );
+
+    /**
+     * 根据任务ID和预期执行版本抢占任务
+     */
+    @Update("""
+    UPDATE analysis_task
+    SET status = 1,
+        start_time = NOW(),
+        finish_time = NULL,
+        execution_version = execution_version + 1
+    WHERE id = #{taskId}
+      AND status = 0
+      AND execution_version = #{expectedExecutionVersion}
+    """)
+    int claimTaskByVersion(
+            @Param("taskId") Long taskId,
+            @Param("expectedExecutionVersion")
+            Integer expectedExecutionVersion
+    );
+
 }

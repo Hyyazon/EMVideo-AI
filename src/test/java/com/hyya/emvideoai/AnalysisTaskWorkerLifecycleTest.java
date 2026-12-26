@@ -78,6 +78,8 @@ class AnalysisTaskWorkerLifecycleTest {
 
     private AnalysisTask task;
 
+    private static final Integer EXPECTED_VERSION = 2;
+
     @BeforeEach
     void setUp() {
 
@@ -90,6 +92,20 @@ class AnalysisTaskWorkerLifecycleTest {
         task.setStatus(
                 AnalysisTaskStatus.RUNNING.getCode()
         );
+    }
+
+    /**
+     * 模拟本地登记成功，但数据库条件抢占失败。
+     */
+    private void mockMessageClaimMiss() {
+
+        when(executionRegistry.register(TASK_ID))
+                .thenReturn(true);
+
+        when(analysisTaskTransactionService.claimAndLoadByVersion(
+                TASK_ID,
+                EXPECTED_VERSION
+        )).thenReturn(null);
     }
 
     /**
@@ -301,4 +317,258 @@ class AnalysisTaskWorkerLifecycleTest {
                 })
                 .toList();
     }
+
+    /**
+     * TEST-09E：
+     * 当前 JVM 不存在相同 taskId 的执行记录，
+     * 但数据库条件抢占成功，应正确执行任务。
+     */
+    @Test
+    void shouldAcceptMessageWhenClaimSucceeds() {
+
+        when(executionRegistry.register(TASK_ID))
+                .thenReturn(true);
+
+        when(analysisTaskTransactionService.claimAndLoadByVersion(
+                TASK_ID,
+                EXPECTED_VERSION
+        )).thenReturn(task);
+
+        // 模拟已抢占任务，但媒体资源不存在
+        when(mediaMapper.selectOne(any()))
+                .thenReturn(null);
+
+        when(analysisTaskMapper.markFailed(
+                TASK_ID,
+                EXECUTION_VERSION,
+                ErrorCode.RESOURCE_NOT_FOUND.getCode(),
+                ErrorCode.RESOURCE_NOT_FOUND.getMessage()
+        )).thenReturn(1);
+
+        TaskDispatchResult result =
+                worker.executeTaskByMessage(
+                        TASK_ID,
+                        EXPECTED_VERSION
+                );
+
+        assertEquals(TaskDispatchResult.ACCEPTED, result);
+
+        // 验证确实进入共享业务执行逻辑
+        verify(mediaMapper).selectOne(any());
+
+        verify(analysisTaskMapper).markFailed(
+                TASK_ID,
+                EXECUTION_VERSION,
+                ErrorCode.RESOURCE_NOT_FOUND.getCode(),
+                ErrorCode.RESOURCE_NOT_FOUND.getMessage()
+        );
+
+        verify(executionRegistry).unregister(TASK_ID);
+    }
+
+    /**
+     * TEST-09F：
+     * 当前 JVM 不存在相同 taskId 的执行记录，
+     * 且数据库条件抢占失败，应忽略过时消息。
+     */
+    @Test
+    void shouldIgnoreObsoleteMessage() {
+
+        mockMessageClaimMiss();
+
+        task.setExecutionVersion(3);
+        task.setStatus(AnalysisTaskStatus.QUEUED.getCode());
+
+        when(analysisTaskMapper.selectById(TASK_ID))
+                .thenReturn(task);
+
+        TaskDispatchResult result =
+                worker.executeTaskByMessage(
+                        TASK_ID,
+                        EXPECTED_VERSION
+                );
+
+        assertEquals(TaskDispatchResult.OBSOLETE, result);
+
+        verifyNoInteractions(mediaMapper);
+        verifyNoInteractions(asrService);
+        verifyNoInteractions(llmService);
+
+        verify(executionRegistry).unregister(TASK_ID);
+    }
+
+    /**
+     * 模拟本地登记成功及数据库条件抢占失败。
+     */
+    @Test
+    void shouldIgnoreMessageWhenTaskDoesNotExist() {
+
+        mockMessageClaimMiss();
+
+        when(analysisTaskMapper.selectById(TASK_ID))
+                .thenReturn(null);
+
+        TaskDispatchResult result =
+                worker.executeTaskByMessage(
+                        TASK_ID,
+                        EXPECTED_VERSION
+                );
+
+        assertEquals(TaskDispatchResult.OBSOLETE, result);
+
+        verifyNoInteractions(mediaMapper);
+
+        verify(executionRegistry).unregister(TASK_ID);
+    }
+
+    /**
+     * 模拟本地登记成功及数据库条件抢占失败。
+     */
+    @Test
+    void shouldIgnoreMessageWhenTaskIsTerminal() {
+
+        mockMessageClaimMiss();
+
+        task.setExecutionVersion(EXPECTED_VERSION);
+        task.setStatus(AnalysisTaskStatus.SUCCESS.getCode());
+
+        when(analysisTaskMapper.selectById(TASK_ID))
+                .thenReturn(task);
+
+        TaskDispatchResult result =
+                worker.executeTaskByMessage(
+                        TASK_ID,
+                        EXPECTED_VERSION
+                );
+
+        assertEquals(TaskDispatchResult.OBSOLETE, result);
+
+        verifyNoInteractions(mediaMapper);
+
+        verify(executionRegistry).unregister(TASK_ID);
+    }
+
+    /**
+     * 模拟本地登记成功及数据库条件抢占失败。
+     */
+    @Test
+    void shouldRetryWhenCurrentTaskCannotBeClaimed() {
+
+        mockMessageClaimMiss();
+
+        task.setExecutionVersion(EXPECTED_VERSION);
+        task.setStatus(AnalysisTaskStatus.QUEUED.getCode());
+
+        when(analysisTaskMapper.selectById(TASK_ID))
+                .thenReturn(task);
+
+        TaskDispatchResult result =
+                worker.executeTaskByMessage(
+                        TASK_ID,
+                        EXPECTED_VERSION
+                );
+
+        assertEquals(TaskDispatchResult.RETRY_LATER, result);
+
+        verifyNoInteractions(mediaMapper);
+
+        verify(executionRegistry).unregister(TASK_ID);
+    }
+
+    /**
+     * 模拟本地登记成功及数据库条件抢占失败。
+     */
+    @Test
+    void shouldRetryWhenMessageVersionIsAhead() {
+
+        mockMessageClaimMiss();
+
+        task.setExecutionVersion(1);
+        task.setStatus(AnalysisTaskStatus.QUEUED.getCode());
+
+        when(analysisTaskMapper.selectById(TASK_ID))
+                .thenReturn(task);
+
+        TaskDispatchResult result =
+                worker.executeTaskByMessage(
+                        TASK_ID,
+                        EXPECTED_VERSION
+                );
+
+        assertEquals(TaskDispatchResult.RETRY_LATER, result);
+
+        verifyNoInteractions(mediaMapper);
+
+        verify(executionRegistry).unregister(TASK_ID);
+    }
+
+    /**
+     * TEST-09G：
+     * 当前 JVM 不存在相同 taskId 的执行记录，
+     * 且数据库条件抢占失败，应忽略过时消息。
+     */
+    @Test
+    void shouldNotUnregisterWhenMessageRegisterFails() {
+
+        when(executionRegistry.register(TASK_ID))
+                .thenReturn(false);
+
+        task.setExecutionVersion(EXPECTED_VERSION);
+        task.setStatus(AnalysisTaskStatus.QUEUED.getCode());
+
+        when(analysisTaskMapper.selectById(TASK_ID))
+                .thenReturn(task);
+
+        TaskDispatchResult result =
+                worker.executeTaskByMessage(
+                        TASK_ID,
+                        EXPECTED_VERSION
+                );
+
+        assertEquals(TaskDispatchResult.RETRY_LATER, result);
+
+        // 未获得本地执行资格，禁止抢占数据库
+        verifyNoInteractions(analysisTaskTransactionService);
+
+        // 禁止注销其他线程的执行记录
+        verify(executionRegistry, never())
+                .unregister(TASK_ID);
+
+        verifyNoInteractions(mediaMapper);
+    }
+
+    /**
+     * 测试方法：shouldPropagateClaimExceptionAndUnregister
+     * 测试描述：模拟数据库异常，应抛出异常并注销执行记录。
+     */
+    @Test
+    void shouldPropagateClaimExceptionAndUnregister() {
+
+        when(executionRegistry.register(TASK_ID))
+                .thenReturn(true);
+
+        when(analysisTaskTransactionService.claimAndLoadByVersion(
+                TASK_ID,
+                EXPECTED_VERSION
+        )).thenThrow(
+                new RuntimeException("模拟数据库异常")
+        );
+
+        RuntimeException exception = assertThrows(
+                RuntimeException.class,
+                () -> worker.executeTaskByMessage(
+                        TASK_ID,
+                        EXPECTED_VERSION
+                )
+        );
+
+        assertEquals("模拟数据库异常", exception.getMessage());
+
+        verify(executionRegistry).unregister(TASK_ID);
+
+        verifyNoInteractions(analysisTaskMapper);
+        verifyNoInteractions(mediaMapper);
+        verifyNoInteractions(llmService);
+    }
+
 }

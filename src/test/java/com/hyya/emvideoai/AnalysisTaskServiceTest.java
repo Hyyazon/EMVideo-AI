@@ -4,6 +4,8 @@ package com.hyya.emvideoai;
 // 以下项目内部类的 import 根据实际包名补充
 
 import com.hyya.emvideoai.domain.pojo.AnalysisTask;
+import com.hyya.emvideoai.domain.pojo.AnalysisTaskOutbox;
+import com.hyya.emvideoai.domain.pojo.AnalysisTaskStageRecord;
 import com.hyya.emvideoai.domain.pojo.Media;
 import com.hyya.emvideoai.enums.AnalysisTaskStage;
 import com.hyya.emvideoai.enums.AnalysisTaskStatus;
@@ -11,6 +13,8 @@ import com.hyya.emvideoai.enums.ErrorCode;
 import com.hyya.emvideoai.enums.MediaStatus;
 import com.hyya.emvideoai.exception.BusinessException;
 import com.hyya.emvideoai.mapper.AnalysisTaskMapper;
+import com.hyya.emvideoai.mapper.AnalysisTaskOutboxMapper;
+import com.hyya.emvideoai.mapper.AnalysisTaskStageMapper;
 import com.hyya.emvideoai.mapper.MediaMapper;
 import com.hyya.emvideoai.service.AnalysisTaskService;
 import com.hyya.emvideoai.utils.SecurityUtils;
@@ -22,13 +26,17 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import org.springframework.test.context.DynamicPropertyRegistry;
+import org.springframework.test.context.DynamicPropertySource;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.util.*;
 import java.util.concurrent.*;
 
 import static org.junit.jupiter.api.Assertions.*;
 
-@SpringBootTest
+@SpringBootTest(properties = "app.scheduling.enabled=false")
 class AnalysisTaskServiceTest {
 
     @Autowired
@@ -39,6 +47,20 @@ class AnalysisTaskServiceTest {
 
     @Autowired
     private MediaMapper mediaMapper;
+
+    @Autowired
+    private AnalysisTaskOutboxMapper outboxMapper;
+
+    @Autowired
+    private AnalysisTaskStageMapper analysisTaskStageMapper;
+
+    @Autowired
+    private PlatformTransactionManager transactionManager;
+
+    @DynamicPropertySource
+    static void configureDatabase(DynamicPropertyRegistry registry) {
+        AnalysisTaskTestDatabase.configure(registry);
+    }
 
     private static final Long USER_ID = 1L;
 
@@ -377,4 +399,109 @@ class AnalysisTaskServiceTest {
 
         assertEquals(0L, countTasks(mediaId));
     }
+
+    private List<AnalysisTaskOutbox> findOutboxEvents(Long taskId) {
+
+        return outboxMapper.selectList(
+                new LambdaQueryWrapper<AnalysisTaskOutbox>()
+                        .eq(AnalysisTaskOutbox::getTaskId, taskId)
+        );
+    }
+
+    @Test
+    void shouldCreateOutboxEventWhenSubmitTask() {
+
+        Long mediaId = createTestMedia(
+                USER_ID,
+                MediaStatus.AVAILABLE.getCode()
+        );
+
+        Long taskId = submitAsUser(USER_ID, mediaId);
+
+        List<AnalysisTaskOutbox> events = findOutboxEvents(taskId);
+
+        assertEquals(1, events.size());
+
+        AnalysisTaskOutbox event = events.get(0);
+
+        assertEquals(taskId, event.getTaskId());
+        assertEquals(0, event.getExpectedExecutionVersion());
+        assertEquals(0, event.getStatus());
+        assertEquals(0, event.getSendAttemptCount());
+
+        assertNotNull(event.getNextSendTime());
+
+        assertNull(event.getSendToken());
+        assertNull(event.getLeaseExpireTime());
+        assertNull(event.getSendTime());
+    }
+
+    @Test
+    void shouldNotCreateDuplicateOutboxEvent() {
+
+        Long mediaId = createTestMedia(
+                USER_ID,
+                MediaStatus.AVAILABLE.getCode()
+        );
+
+        Long taskId1 = submitAsUser(USER_ID, mediaId);
+        Long taskId2 = submitAsUser(USER_ID, mediaId);
+
+        assertEquals(taskId1, taskId2);
+
+        assertEquals(1, findOutboxEvents(taskId1).size());
+    }
+
+    @Test
+    void shouldRollbackTaskStagesAndOutboxTogether() {
+
+        Long mediaId = createTestMedia(
+                USER_ID,
+                MediaStatus.AVAILABLE.getCode()
+        );
+
+        TransactionTemplate transactionTemplate =
+                new TransactionTemplate(transactionManager);
+
+        Long taskId = transactionTemplate.execute(status -> {
+
+            Long id = submitAsUser(USER_ID, mediaId);
+
+            // 确认事务内部已经写入主任务
+            assertNotNull(analysisTaskMapper.selectById(id));
+
+            // 确认三个阶段已经创建
+            assertEquals(3L,
+                    analysisTaskStageMapper.selectCount(
+                            new LambdaQueryWrapper<AnalysisTaskStageRecord>()
+                                    .eq(AnalysisTaskStageRecord::getTaskId, id)
+                    )
+            );
+
+            // 确认 Outbox 消息已经创建
+            assertEquals(1, findOutboxEvents(id).size());
+
+            // 强制回滚当前事务
+            status.setRollbackOnly();
+
+            return id;
+        });
+
+        assertNotNull(taskId);
+
+        // 主任务已经回滚
+        assertNull(analysisTaskMapper.selectById(taskId));
+
+        // 阶段记录已经回滚
+        assertEquals(0L,
+                analysisTaskStageMapper.selectCount(
+                        new LambdaQueryWrapper<AnalysisTaskStageRecord>()
+                                .eq(AnalysisTaskStageRecord::getTaskId, taskId)
+                )
+        );
+
+        // Outbox 消息已经回滚
+        assertTrue(findOutboxEvents(taskId).isEmpty());
+    }
+
 }

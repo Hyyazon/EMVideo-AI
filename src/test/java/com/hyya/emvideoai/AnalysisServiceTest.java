@@ -14,6 +14,7 @@ import java.util.Objects;
 
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 
 @SpringBootTest
 class AnalysisServiceTest {
@@ -25,6 +26,49 @@ class AnalysisServiceTest {
     private SiliconFlowProperties properties;
 
     @Test
+    @EnabledIfSystemProperty(
+            named = "emvideo.manual-smoke",
+            matches = "true"
+    )
+    void testAnalyzeMedia() {
+
+        try (MockedStatic<SecurityUtils> securityUtils =
+                     Mockito.mockStatic(SecurityUtils.class)) {
+
+            securityUtils.when(SecurityUtils::getCurrentUserId)
+                    .thenReturn(3L);
+
+            VideoAnalysisResult result =
+                    analysisService.analyzeMedia(5L);
+
+            assertNotNull(result);
+            assertFalse(result.transcript().isBlank());
+            assertNotNull(result.summary());
+            assertFalse(result.summary().summary().isBlank());
+            assertNotNull(result.summary().keywords());
+            assertNotNull(result.summary().keyPoints());
+
+            System.out.println("媒体ID：" + result.mediaId());
+
+            System.out.println("原始转录：");
+            System.out.println(result.transcript());
+
+            System.out.println("视频摘要：");
+            System.out.println(result.summary().summary());
+
+            System.out.println("关键词：");
+            System.out.println(result.summary().keywords());
+
+            System.out.println("知识点：");
+            System.out.println(result.summary().keyPoints());
+        }
+    }
+
+    @Test
+    @EnabledIfSystemProperty(
+            named = "emvideo.manual-smoke",
+            matches = "true"
+    )
     void testTranscribeMedia() {
 
         String envKey = System.getenv("SILICONFLOW_API_KEY");
@@ -60,41 +104,6 @@ class AnalysisServiceTest {
 
             System.out.println("语音识别结果：");
             System.out.println(text);
-        }
-    }
-
-    @Test
-    void testAnalyzeMedia() {
-
-        try (MockedStatic<SecurityUtils> securityUtils =
-                     Mockito.mockStatic(SecurityUtils.class)) {
-
-            securityUtils.when(SecurityUtils::getCurrentUserId)
-                    .thenReturn(3L);
-
-            VideoAnalysisResult result =
-                    analysisService.analyzeMedia(5L);
-
-            assertNotNull(result);
-            assertFalse(result.transcript().isBlank());
-            assertNotNull(result.summary());
-            assertFalse(result.summary().summary().isBlank());
-            assertNotNull(result.summary().keywords());
-            assertNotNull(result.summary().keyPoints());
-
-            System.out.println("媒体ID：" + result.mediaId());
-
-            System.out.println("原始转录：");
-            System.out.println(result.transcript());
-
-            System.out.println("视频摘要：");
-            System.out.println(result.summary().summary());
-
-            System.out.println("关键词：");
-            System.out.println(result.summary().keywords());
-
-            System.out.println("知识点：");
-            System.out.println(result.summary().keyPoints());
         }
     }
 }

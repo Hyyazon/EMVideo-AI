@@ -12,8 +12,8 @@ import com.hyya.emvideoai.mapper.AnalysisTaskMapper;
 import com.hyya.emvideoai.mapper.AnalysisTaskStageMapper;
 import com.hyya.emvideoai.mapper.MediaMapper;
 import com.hyya.emvideoai.security.LoginUser;
-import com.hyya.emvideoai.service.AnalysisTaskService;
 import com.hyya.emvideoai.service.impl.AnalysisTaskServiceImpl;
+import com.hyya.emvideoai.support.AnalysisTaskOutboxService;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -53,6 +53,9 @@ class AnalysisTaskResultValidationTest {
     @Mock
     private AnalysisTaskStageMapper stageMapper;
 
+    @Mock
+    private AnalysisTaskOutboxService analysisTaskOutboxService;
+
     private final ObjectMapper objectMapper = new ObjectMapper();
 
     private AnalysisTaskServiceImpl service;
@@ -64,7 +67,8 @@ class AnalysisTaskResultValidationTest {
                 taskMapper,
                 siliconFlowProperties,
                 objectMapper,
-                stageMapper
+                stageMapper,
+                analysisTaskOutboxService
         );
     }
 

@@ -1,10 +1,13 @@
 package com.hyya.emvideoai;
 
+import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.hyya.emvideoai.domain.pojo.AnalysisTask;
+import com.hyya.emvideoai.domain.pojo.AnalysisTaskOutbox;
 import com.hyya.emvideoai.domain.pojo.Media;
 import com.hyya.emvideoai.enums.ErrorCode;
 import com.hyya.emvideoai.exception.BusinessException;
 import com.hyya.emvideoai.mapper.AnalysisTaskMapper;
+import com.hyya.emvideoai.mapper.AnalysisTaskOutboxMapper;
 import com.hyya.emvideoai.mapper.MediaMapper;
 import com.hyya.emvideoai.service.AnalysisTaskService;
 import com.hyya.emvideoai.utils.SecurityUtils;
@@ -23,7 +26,7 @@ import java.util.concurrent.*;
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.mockStatic;
 
-@SpringBootTest
+@SpringBootTest(properties = "app.scheduling.enabled=false")
 class AnalysisTaskRetryTest {
 
     @Autowired
@@ -34,6 +37,9 @@ class AnalysisTaskRetryTest {
 
     @Autowired
     private MediaMapper mediaMapper;
+
+    @Autowired
+    private AnalysisTaskOutboxMapper outboxMapper;
 
     private static final Long USER_ID = 900000001L;
     private static final Long OTHER_USER_ID = 900000002L;
@@ -142,6 +148,27 @@ class AnalysisTaskRetryTest {
         assertNull(actual.getErrorCode());
         assertNull(actual.getErrorMessage());
         assertNull(actual.getResultJson());
+
+        List<AnalysisTaskOutbox> events =
+                outboxMapper.selectList(
+                        new LambdaQueryWrapper<AnalysisTaskOutbox>()
+                                .eq(AnalysisTaskOutbox::getTaskId,
+                                        task.getId())
+                );
+
+        assertEquals(1, events.size());
+
+        AnalysisTaskOutbox event = events.get(0);
+
+        assertEquals(task.getId(), event.getTaskId());
+        assertEquals(task.getExecutionVersion(),
+                event.getExpectedExecutionVersion());
+
+        assertEquals(0, event.getStatus());
+        assertEquals(0, event.getSendAttemptCount());
+
+        assertNotNull(event.getNextSendTime());
+
     }
 
     @Test

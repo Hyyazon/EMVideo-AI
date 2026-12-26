@@ -1,0 +1,38 @@
+services:
+  namesrv:
+    image: apache/rocketmq:5.5.0
+    container_name: emvideo-rocketmq-namesrv
+    ports:
+      - "127.0.0.1:19876:9876"
+    environment:
+      JAVA_OPT_EXT: "-Xms256m -Xmx512m"
+    command: sh mqnamesrv
+    networks:
+      - rocketmq
+
+  broker:
+    image: apache/rocketmq:5.5.0
+    container_name: emvideo-rocketmq-broker
+    ports:
+      - "127.0.0.1:11909:11909"
+      - "127.0.0.1:11911:11911"
+    environment:
+      NAMESRV_ADDR: namesrv:9876
+      JAVA_OPT_EXT: "-Xms512m -Xmx1024m -Xmn256m"
+    volumes:
+      - ./broker.conf:/etc/rocketmq/broker.conf:ro
+      - broker-store:/home/rocketmq/store
+      - broker-logs:/home/rocketmq/logs
+    command: sh mqbroker -c /etc/rocketmq/broker.conf
+    depends_on:
+      - namesrv
+    networks:
+      - rocketmq
+
+networks:
+  rocketmq:
+    driver: bridge
+
+volumes:
+  broker-store:
+  broker-logs:

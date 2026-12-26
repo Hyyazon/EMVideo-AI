@@ -46,6 +46,7 @@ import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.mockStatic;
+import com.hyya.emvideoai.support.AnalysisTaskOutboxService;
 
 @SpringBootTest(
         classes = AnalysisTaskQueryTest.QueryTestConfiguration.class,
@@ -59,7 +60,13 @@ class AnalysisTaskQueryTest {
     @Configuration(proxyBeanMethods = false)
     @EnableAutoConfiguration
     @MapperScan(basePackageClasses = AnalysisTaskMapper.class)
-    @Import({AnalysisTaskServiceImpl.class, MybatisPlusConfig.class, SiliconFlowProperties.class, SchedulingConfig.class})
+    @Import({
+            AnalysisTaskServiceImpl.class,
+            MybatisPlusConfig.class,
+            SiliconFlowProperties.class,
+            SchedulingConfig.class,
+            AnalysisTaskOutboxService.class
+    })
     static class QueryTestConfiguration {
     }
 

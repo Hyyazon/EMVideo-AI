@@ -5,6 +5,9 @@ import com.hyya.emvideoai.domain.pojo.AnalysisTask;
 import com.hyya.emvideoai.domain.pojo.AnalysisTaskStageRecord;
 import com.hyya.emvideoai.enums.AnalysisTaskStageCode;
 import com.hyya.emvideoai.enums.AnalysisTaskStageStatus;
+import com.hyya.emvideoai.enums.AnalysisTaskStatus;
+import com.hyya.emvideoai.enums.ErrorCode;
+import com.hyya.emvideoai.exception.BusinessException;
 import com.hyya.emvideoai.exception.TaskExecutionLostException;
 import com.hyya.emvideoai.mapper.AnalysisTaskMapper;
 import com.hyya.emvideoai.mapper.AnalysisTaskStageMapper;
@@ -339,6 +342,69 @@ public class AnalysisTaskTransactionService {
             throw new TaskExecutionLostException("任务执行丢失，taskId=" + taskId);
         }
 
+    }
+
+    /**
+     * 根据任务ID和执行版本抢占任务
+     * @param taskId 任务ID
+     * @param expectedExecutionVersion 预期执行版本
+     * @return 抢占成功返回任务信息，否则返回null
+     */
+    @Transactional(rollbackFor = Exception.class)
+    public AnalysisTask claimAndLoadByVersion(
+            Long taskId,
+            Integer expectedExecutionVersion
+    ) {
+
+        // 1. 参数校验
+        if (taskId == null || taskId <= 0
+                || expectedExecutionVersion == null
+                || expectedExecutionVersion < 0) {
+
+            throw new BusinessException(ErrorCode.INVALID_REQUEST);
+        }
+
+        // 2. CAS抢占任务
+        int affectedRows = analysisTaskMapper.claimTaskByVersion(
+                taskId,
+                expectedExecutionVersion
+        );
+
+        // 3. 未获得执行资格
+        if (affectedRows == 0) {
+            return null;
+        }
+
+        if (affectedRows != 1) {
+            throw new IllegalStateException(
+                    "任务抢占结果异常，taskId=" + taskId
+            );
+        }
+
+        // 4. 查询抢占后的任务
+        AnalysisTask task = analysisTaskMapper.selectById(taskId);
+
+        if (task == null) {
+            throw new IllegalStateException(
+                    "抢占成功后未查询到任务，taskId=" + taskId
+            );
+        }
+
+        // 5. 校验任务状态及新执行版本
+        if (!Objects.equals(
+                task.getStatus(),
+                AnalysisTaskStatus.RUNNING.getCode()
+        ) || !Objects.equals(
+                task.getExecutionVersion(),
+                expectedExecutionVersion + 1
+        )) {
+
+            throw new IllegalStateException(
+                    "抢占后的任务状态或版本异常，taskId=" + taskId
+            );
+        }
+
+        return task;
     }
 
 }
