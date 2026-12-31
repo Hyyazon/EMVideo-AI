@@ -297,6 +297,12 @@ public class AnalysisTaskWorker {
             );
 
             // 5. 执行 OCR 阶段
+            updateStage(
+                    taskId,
+                    executionVersion,
+                    AnalysisTaskStage.OCR_RECOGNIZING
+            );
+
             StorageObjectInfo ocrInfo = executeOcrStage(
                     task,
                     media,
