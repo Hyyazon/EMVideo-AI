@@ -69,6 +69,10 @@ public enum ErrorCode {
 
     MEDIA_HAS_ACTIVE_TASK(2204, "媒体存在正在等待或执行的分析任务，暂时无法删除", HttpStatus.CONFLICT),
 
+    AUDIO_SEGMENT_FAILED(2205, "音频切分失败", HttpStatus.INTERNAL_SERVER_ERROR),
+
+    VIDEO_FRAME_EXTRACT_FAILED(2207, "视频帧提取失败", HttpStatus.INTERNAL_SERVER_ERROR),
+
 
     // ==================== ASR 语音识别 3xxx ====================
 
@@ -129,7 +133,24 @@ public enum ErrorCode {
 
     TASK_INTERRUPTED(7006, "任务异常中断，已达到自动恢复次数上限", HttpStatus.CONFLICT),
 
-    TASK_EXECUTION_TIMEOUT(7007, "任务执行超时", HttpStatus.CONFLICT);
+    TASK_EXECUTION_TIMEOUT(7007, "任务执行超时", HttpStatus.CONFLICT),
+
+    // ==================== OCR 图像文字识别 8xxx ====================
+
+    OCR_REQUEST_FAILED(
+            8001, "图像识别服务调用失败", HttpStatus.BAD_GATEWAY),
+
+    OCR_RATE_LIMITED(
+            8002, "图像识别服务暂时繁忙", HttpStatus.SERVICE_UNAVAILABLE),
+
+    OCR_TIMEOUT(
+            8003, "图像识别服务超时", HttpStatus.GATEWAY_TIMEOUT),
+
+    OCR_INVALID_RESPONSE(
+            8004, "图像识别服务响应异常", HttpStatus.BAD_GATEWAY),
+
+    OCR_INVALID_IMAGE(
+            8005, "图像文件无效", HttpStatus.BAD_REQUEST);
 
 
     private final int code;

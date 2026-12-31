@@ -4,8 +4,7 @@ package com.hyya.emvideoai;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.hyya.emvideoai.config.MinioProperties;
 import com.hyya.emvideoai.config.SiliconFlowProperties;
-import com.hyya.emvideoai.domain.dto.StorageObjectInfo;
-import com.hyya.emvideoai.domain.dto.VideoSummary;
+import com.hyya.emvideoai.domain.dto.*;
 import com.hyya.emvideoai.domain.pojo.AnalysisTask;
 import com.hyya.emvideoai.domain.pojo.AnalysisTaskStageRecord;
 import com.hyya.emvideoai.enums.*;
@@ -14,8 +13,8 @@ import com.hyya.emvideoai.exception.TaskExecutionLostException;
 import com.hyya.emvideoai.mapper.*;
 import com.hyya.emvideoai.scheduler.AnalysisTaskWorker;
 import com.hyya.emvideoai.service.*;
-import com.hyya.emvideoai.support.AnalysisTaskExecutionRegistry;
-import com.hyya.emvideoai.support.AnalysisTaskTransactionService;
+import com.hyya.emvideoai.service.impl.VideoContextServiceImpl;
+import com.hyya.emvideoai.support.*;
 import io.minio.MinioClient;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -45,7 +44,7 @@ class AnalysisTaskWorkerExecutionLostTest {
     private MediaProcessingService mediaProcessingService;
 
     @Mock
-    private ASRService asrService;
+    private SegmentedASRService segmentedASRService;
 
     @Mock
     private LLMService llmService;
@@ -69,13 +68,10 @@ class AnalysisTaskWorkerExecutionLostTest {
     private MinioClient minioClient;
 
     @Mock
-    private MinioProperties properties;
+    private MinioProperties minioProperties;
 
     @Mock
     private SiliconFlowProperties siliconFlowProperties;
-
-    @InjectMocks
-    private AnalysisTaskWorker worker;
 
     private static final Long TASK_ID = 100L;
 
@@ -85,16 +81,33 @@ class AnalysisTaskWorkerExecutionLostTest {
             AnalysisTaskStageCode.LLM_ANALYSIS.getCode();
 
     private static final String OBJECT_KEY =
-            "test/transcript.txt";
+            "test/transcript.json";
+
+    private static final String OCR_OBJECT_KEY =
+            "test/ocr.json";
 
     private static final String TRANSCRIPT =
             "这是一段用于测试的转录文本";
+
+    private static final String EXPECTED_CONTEXT =
+            "[00:00:00.000 - 00:00:30.000]\n"
+                    + "语音：\n"
+                    + TRANSCRIPT;
 
     private AnalysisTask task;
 
     private AnalysisTaskStageRecord stageRecord;
 
     private StorageObjectInfo transcriptInfo;
+
+    private AnalysisTaskWorker worker;
+
+    private StorageObjectInfo ocrInfo;
+
+    private Integer executionVersion;
+
+    @Mock
+    private VideoOCRService videoOCRService;
 
     @BeforeEach
     void setUp() {
@@ -118,6 +131,39 @@ class AnalysisTaskWorkerExecutionLostTest {
                 OBJECT_KEY,
                 "a".repeat(64),
                 128L
+        );
+
+        ocrInfo = new StorageObjectInfo(
+                OCR_OBJECT_KEY,
+                "b".repeat(64),
+                128L
+        );
+
+        worker = new AnalysisTaskWorker(
+                analysisTaskMapper,
+                mediaMapper,
+                mediaProcessingService,
+                segmentedASRService,
+                llmService,
+                objectMapper,
+                analysisTaskTransactionService,
+                executionRegistry,
+                objectStorageService,
+                analysisTaskStageMapper,
+                minioClient,
+                minioProperties,
+                siliconFlowProperties,
+                new TranscriptArtifactReader(
+                        objectStorageService,
+                        objectMapper
+                ),
+                videoOCRService,
+                new OCRArtifactReader(
+                        objectStorageService,
+                        objectMapper
+                ),
+                new VideoContextServiceImpl(),
+                new VideoContextFormatter()
         );
 
         when(siliconFlowProperties.getBaseUrl())
@@ -172,7 +218,7 @@ class AnalysisTaskWorkerExecutionLostTest {
                 List.of("执行权保护")
         );
 
-        when(llmService.summarize(TRANSCRIPT))
+        when(llmService.summarize(EXPECTED_CONTEXT))
                 .thenReturn(summary);
 
         TaskExecutionLostException lostException =
@@ -198,7 +244,7 @@ class AnalysisTaskWorkerExecutionLostTest {
 
         assertSame(lostException, actual);
 
-        verify(llmService).summarize(TRANSCRIPT);
+        verify(llmService).summarize(EXPECTED_CONTEXT);
 
         verify(analysisTaskTransactionService)
                 .completeLlmStage(
@@ -273,7 +319,7 @@ class AnalysisTaskWorkerExecutionLostTest {
                         ErrorCode.INVALID_REQUEST
                 );
 
-        when(llmService.summarize(TRANSCRIPT))
+        when(llmService.summarize(EXPECTED_CONTEXT))
                 .thenThrow(businessException);
 
         BusinessException actual =
@@ -322,10 +368,11 @@ class AnalysisTaskWorkerExecutionLostTest {
     }
 
     /**
-     * 模拟阶段抢占成功及转录文本下载成功。
+     * 模拟阶段抢占成功以及 ASR、OCR 产物下载成功。
      */
     private void mockClaimAndDownload() throws Exception {
 
+        // 1. 模拟阶段抢占成功
         when(analysisTaskStageMapper.claimStage(
                 eq(TASK_ID),
                 eq(STAGE_CODE),
@@ -333,13 +380,46 @@ class AnalysisTaskWorkerExecutionLostTest {
                 anyString()
         )).thenReturn(1);
 
-        when(objectStorageService.download(OBJECT_KEY))
-                .thenReturn(
-                        new ByteArrayInputStream(
-                                TRANSCRIPT.getBytes(
-                                        StandardCharsets.UTF_8
+        // 2. 构造结构化 ASR 文档
+        TranscriptDocument transcriptDocument =
+                new TranscriptDocument(
+                        TranscriptDocument.CURRENT_SCHEMA_VERSION,
+                        List.of(
+                                new TranscriptSegment(
+                                        0,
+                                        0,
+                                        30000,
+                                        TRANSCRIPT
                                 )
                         )
+                );
+
+        // 3. 构造结构化 OCR 文档
+        OCRDocument ocrDocument =
+                new OCRDocument(
+                        OCRDocument.CURRENT_SCHEMA_VERSION,
+                        List.of(
+                                new OCRFrame(0, 0L, "")
+                        )
+                );
+
+        // 4. 序列化两个文档
+        byte[] transcriptBytes =
+                objectMapper.writeValueAsBytes(transcriptDocument);
+
+        byte[] ocrBytes =
+                objectMapper.writeValueAsBytes(ocrDocument);
+
+        // 5. 模拟下载 ASR 产物
+        when(objectStorageService.download(OBJECT_KEY))
+                .thenReturn(
+                        new ByteArrayInputStream(transcriptBytes)
+                );
+
+        // 6. 模拟下载 OCR 产物
+        when(objectStorageService.download(OCR_OBJECT_KEY))
+                .thenReturn(
+                        new ByteArrayInputStream(ocrBytes)
                 );
     }
 
@@ -353,6 +433,7 @@ class AnalysisTaskWorkerExecutionLostTest {
                 "executeLlmStage",
                 task,
                 transcriptInfo,
+                ocrInfo,
                 EXECUTION_VERSION,
                 stageRecord
         );
@@ -367,7 +448,7 @@ class AnalysisTaskWorkerExecutionLostTest {
         BusinessException originalException =
                 new BusinessException(ErrorCode.INVALID_REQUEST);
 
-        when(llmService.summarize(TRANSCRIPT))
+        when(llmService.summarize(EXPECTED_CONTEXT))
                 .thenThrow(originalException);
 
         TaskExecutionLostException lostException =

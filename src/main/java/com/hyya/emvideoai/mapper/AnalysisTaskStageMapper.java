@@ -180,4 +180,21 @@ public interface AnalysisTaskStageMapper
             @Param("expectedAttemptId") String expectedAttemptId
     );
 
+    /**
+     * 根据任务ID和阶段码查询阶段记录
+     * @param taskId 任务ID
+     * @param stageCode 阶段码
+     * @return 阶段记录
+     */
+    @Select("""
+    SELECT *
+    FROM analysis_task_stage
+    WHERE task_id = #{taskId}
+      AND stage_code = #{stageCode}
+    """)
+    AnalysisTaskStageRecord selectByTaskIdAndStageCode(
+            @Param("taskId") Long taskId,
+            @Param("stageCode") Integer stageCode
+    );
+
 }

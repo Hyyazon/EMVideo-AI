@@ -3,22 +3,21 @@ package com.hyya.emvideoai;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.hyya.emvideoai.config.MinioProperties;
 import com.hyya.emvideoai.config.SiliconFlowProperties;
-import com.hyya.emvideoai.domain.dto.StorageObjectInfo;
-import com.hyya.emvideoai.domain.dto.VideoSummary;
+import com.hyya.emvideoai.domain.dto.*;
 import com.hyya.emvideoai.domain.pojo.AnalysisTask;
 import com.hyya.emvideoai.domain.pojo.AnalysisTaskStageRecord;
 import com.hyya.emvideoai.enums.AnalysisTaskStageCode;
 import com.hyya.emvideoai.enums.AnalysisTaskStageStatus;
+import com.hyya.emvideoai.enums.AnalysisTaskStatus;
+import com.hyya.emvideoai.enums.ErrorCode;
+import com.hyya.emvideoai.exception.BusinessException;
 import com.hyya.emvideoai.mapper.AnalysisTaskMapper;
 import com.hyya.emvideoai.mapper.AnalysisTaskStageMapper;
 import com.hyya.emvideoai.mapper.MediaMapper;
 import com.hyya.emvideoai.scheduler.AnalysisTaskWorker;
-import com.hyya.emvideoai.service.ASRService;
-import com.hyya.emvideoai.service.LLMService;
-import com.hyya.emvideoai.service.MediaProcessingService;
-import com.hyya.emvideoai.service.ObjectStorageService;
-import com.hyya.emvideoai.support.AnalysisTaskExecutionRegistry;
-import com.hyya.emvideoai.support.AnalysisTaskTransactionService;
+import com.hyya.emvideoai.service.*;
+import com.hyya.emvideoai.service.impl.VideoContextServiceImpl;
+import com.hyya.emvideoai.support.*;
 
 import io.minio.MinioClient;
 
@@ -26,6 +25,8 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
@@ -58,7 +59,7 @@ class AnalysisTaskWorkerLlmStageTest {
     private MediaProcessingService mediaProcessingService;
 
     @Mock
-    private ASRService asrService;
+    private SegmentedASRService segmentedASRService;
 
     @Mock
     private LLMService llmService;
@@ -83,6 +84,9 @@ class AnalysisTaskWorkerLlmStageTest {
     @Mock
     private MinioProperties minioProperties;
 
+    @Mock
+    private VideoOCRService videoOCRService;
+
     private AnalysisTaskWorker worker;
 
     private static final Long TASK_ID = 100L;
@@ -105,6 +109,9 @@ class AnalysisTaskWorkerLlmStageTest {
     private static final String OLD_ATTEMPT_ID =
             "old-attempt-id";
 
+    private StorageObjectInfo ocrInfo;
+
+    private Integer executionVersion;
 
     @BeforeEach
     void setUp() {
@@ -116,7 +123,7 @@ class AnalysisTaskWorkerLlmStageTest {
                 analysisTaskMapper,
                 mediaMapper,
                 mediaProcessingService,
-                asrService,
+                segmentedASRService,
                 llmService,
                 objectMapper,
                 analysisTaskTransactionService,
@@ -125,8 +132,20 @@ class AnalysisTaskWorkerLlmStageTest {
                 analysisTaskStageMapper,
                 minioClient,
                 minioProperties,
-                siliconFlowProperties
+                siliconFlowProperties,
+                new TranscriptArtifactReader(
+                        objectStorageService,
+                        objectMapper
+                ),
+                videoOCRService,
+                new OCRArtifactReader(
+                        objectStorageService,
+                        objectMapper
+                ),
+                new VideoContextServiceImpl(),
+                new VideoContextFormatter()
         );
+
     }
 
 
@@ -137,7 +156,6 @@ class AnalysisTaskWorkerLlmStageTest {
     @Test
     void shouldReuseHistoricalLlmResult() throws Exception {
 
-        // 1. 准备历史结果
         VideoSummary expectedSummary = new VideoSummary(
                 "这是历史视频摘要",
                 List.of("Java", "Spring"),
@@ -147,67 +165,47 @@ class AnalysisTaskWorkerLlmStageTest {
         String resultJson =
                 objectMapper.writeValueAsString(expectedSummary);
 
-        // 2. 计算本轮预期指纹
-        String fingerprint = expectedLlmFingerprint(
+        StorageObjectInfo transcriptInfo = new StorageObjectInfo(
+                "analysis/100/asr/1/test.json",
                 TRANSCRIPT_SHA256,
-                "video-summary-v1"
+                1024L
         );
 
-        // 3. 准备任务
-        AnalysisTask task = mock(AnalysisTask.class);
+        StorageObjectInfo ocrInfo = createBlankOcrInfo();
 
-        when(task.getId()).thenReturn(TASK_ID);
+        String fingerprint = expectedContextFingerprint(
+                transcriptInfo.sha256(),
+                ocrInfo.sha256()
+        );
 
-        when(task.getExecutionVersion())
-                .thenReturn(EXECUTION_VERSION);
+        AnalysisTask task = createContextTestTask();
+        task.setResultJson(resultJson);
 
-        when(task.getResultJson())
-                .thenReturn(resultJson);
-
-        // 4. 准备历史阶段记录
         AnalysisTaskStageRecord stageRecord =
-                mock(AnalysisTaskStageRecord.class);
+                createContextTestStage();
 
-        when(stageRecord.getTaskId()).thenReturn(TASK_ID);
+        stageRecord.setStatus(
+                AnalysisTaskStageStatus.SUCCESS.getCode()
+        );
 
-        when(stageRecord.getStageCode())
-                .thenReturn(AnalysisTaskStageCode.LLM_ANALYSIS.getCode());
+        stageRecord.setExecutionVersion(OLD_STAGE_VERSION);
+        stageRecord.setAttemptId(OLD_ATTEMPT_ID);
+        stageRecord.setInputFingerprint(fingerprint);
 
-        when(stageRecord.getStatus())
-                .thenReturn(AnalysisTaskStageStatus.SUCCESS.getCode());
-
-        when(stageRecord.getExecutionVersion())
-                .thenReturn(OLD_STAGE_VERSION);
-
-        when(stageRecord.getAttemptId())
-                .thenReturn(OLD_ATTEMPT_ID);
-
-        when(stageRecord.getInputFingerprint())
-                .thenReturn(fingerprint);
-
-        // 5. 准备转录文件信息
-        StorageObjectInfo transcriptInfo =
-                new StorageObjectInfo(
-                        TRANSCRIPT_OBJECT_KEY,
-                        TRANSCRIPT_SHA256,
-                        100L
-                );
-
-        // 6. 调用真正的Worker私有方法
         VideoSummary actualSummary =
                 ReflectionTestUtils.invokeMethod(
                         worker,
                         "executeLlmStage",
                         task,
                         transcriptInfo,
+                        ocrInfo,
                         EXECUTION_VERSION,
                         stageRecord
                 );
 
-        // 7. 验证返回结果
         assertEquals(expectedSummary, actualSummary);
 
-        // 8. 验证历史结果复用提交
+        // 验证历史结果复用
         verify(analysisTaskTransactionService)
                 .completeLlmStageByReuse(
                         TASK_ID,
@@ -218,10 +216,10 @@ class AnalysisTaskWorkerLlmStageTest {
                         resultJson
                 );
 
-        // 9. 验证没有调用LLM，也没有下载TXT
+        // 复用时不允许执行外部业务
         verifyNoInteractions(
-                llmService,
                 objectStorageService,
+                llmService,
                 analysisTaskStageMapper
         );
     }
@@ -232,53 +230,89 @@ class AnalysisTaskWorkerLlmStageTest {
      * 历史LLM结果指纹不匹配，需要重新执行
      */
     @Test
-    void shouldReExecuteLlmWhenFingerprintChanges() throws Exception {
+    void shouldReExecuteLlmWhenFingerprintChanges()
+            throws Exception {
 
-        // 1. 准备历史结果
-        VideoSummary oldSummary = new VideoSummary(
-                "旧摘要",
-                List.of("旧关键词"),
-                List.of("旧知识点")
+        VideoSummary expectedSummary = new VideoSummary(
+                "重新生成的视频摘要",
+                List.of("Java", "MySQL"),
+                List.of("Java和数据库基础")
         );
 
-        String oldResultJson =
-                objectMapper.writeValueAsString(oldSummary);
+        // 构造有效 ASR 文档
+        TranscriptDocument transcriptDocument =
+                new TranscriptDocument(
+                        TranscriptDocument.CURRENT_SCHEMA_VERSION,
+                        List.of(
+                                new TranscriptSegment(
+                                        0, 0, 30000, "学习Java"
+                                )
+                        )
+                );
 
-        // 2. 计算当前指纹
-        String currentFingerprint = expectedLlmFingerprint(
+        byte[] transcriptBytes =
+                objectMapper.writeValueAsBytes(transcriptDocument);
+
+        StorageObjectInfo transcriptInfo = new StorageObjectInfo(
+                "analysis/100/asr/2/test.json",
                 TRANSCRIPT_SHA256,
-                "video-summary-v1"
+                transcriptBytes.length
         );
 
-        // 3. 准备任务
-        AnalysisTask task = new AnalysisTask();
-        task.setId(TASK_ID);
-        task.setExecutionVersion(EXECUTION_VERSION);
-        task.setResultJson(oldResultJson);
+        // 构造有效 OCR 文档
+        OCRDocument ocrDocument = new OCRDocument(
+                OCRDocument.CURRENT_SCHEMA_VERSION,
+                List.of(
+                        new OCRFrame(0, 0, "MySQL")
+                )
+        );
 
-        // 4. 准备历史阶段记录
+        byte[] ocrBytes =
+                objectMapper.writeValueAsBytes(ocrDocument);
+
+        StorageObjectInfo ocrInfo = new StorageObjectInfo(
+                "analysis/100/ocr/2/test.json",
+                "b".repeat(64),
+                ocrBytes.length
+        );
+
+        // 模拟历史 ASR 产物发生变化
+        String oldFingerprint = expectedContextFingerprint(
+                "c".repeat(64),
+                ocrInfo.sha256()
+        );
+
+        String currentFingerprint = expectedContextFingerprint(
+                transcriptInfo.sha256(),
+                ocrInfo.sha256()
+        );
+
+        assertNotEquals(oldFingerprint, currentFingerprint);
+
+        AnalysisTask task = createContextTestTask();
+
+        task.setResultJson(
+                objectMapper.writeValueAsString(
+                        new VideoSummary(
+                                "旧视频摘要",
+                                List.of("旧关键词"),
+                                List.of("旧知识点")
+                        )
+                )
+        );
+
         AnalysisTaskStageRecord stageRecord =
-                mock(AnalysisTaskStageRecord.class);
+                createContextTestStage();
 
-        when(stageRecord.getTaskId()).thenReturn(TASK_ID);
+        stageRecord.setStatus(
+                AnalysisTaskStageStatus.SUCCESS.getCode()
+        );
 
-        when(stageRecord.getStageCode())
-                .thenReturn(AnalysisTaskStageCode.LLM_ANALYSIS.getCode());
+        stageRecord.setExecutionVersion(OLD_STAGE_VERSION);
+        stageRecord.setAttemptId(OLD_ATTEMPT_ID);
+        stageRecord.setInputFingerprint(oldFingerprint);
 
-        when(stageRecord.getStatus())
-                .thenReturn(AnalysisTaskStageStatus.SUCCESS.getCode());
-
-        when(stageRecord.getExecutionVersion())
-                .thenReturn(OLD_STAGE_VERSION);
-
-        when(stageRecord.getAttemptId())
-                .thenReturn(OLD_ATTEMPT_ID);
-
-        // 故意设置不同的历史指纹
-        when(stageRecord.getInputFingerprint())
-                .thenReturn("old-fingerprint");
-
-        // 5. 模拟阶段失效成功
+        // 模拟历史成功结果失效
         when(analysisTaskStageMapper.invalidateStage(
                 TASK_ID,
                 AnalysisTaskStageCode.LLM_ANALYSIS.getCode(),
@@ -287,104 +321,68 @@ class AnalysisTaskWorkerLlmStageTest {
                 OLD_ATTEMPT_ID
         )).thenReturn(1);
 
-        // 6. 模拟获取阶段执行权成功
-        when(analysisTaskStageMapper.claimStage(
-                eq(TASK_ID),
-                eq(AnalysisTaskStageCode.LLM_ANALYSIS.getCode()),
-                eq(EXECUTION_VERSION),
-                anyString()
-        )).thenReturn(1);
+        mockClaimLlmStage();
 
-        // 7. 模拟MinIO下载TXT
-        String transcript = "这是一段用于测试的视频转录文本";
-
-        when(objectStorageService.download(TRANSCRIPT_OBJECT_KEY))
-                .thenReturn(
-                        new ByteArrayInputStream(
-                                transcript.getBytes(StandardCharsets.UTF_8)
-                        )
-                );
-
-        // 8. 模拟LLM返回新结果
-        VideoSummary newSummary = new VideoSummary(
-                "这是重新生成的视频摘要",
-                List.of("Java", "Redis"),
-                List.of("缓存", "数据库")
+        // 模拟读取两种产物
+        when(objectStorageService.download(
+                transcriptInfo.objectKey()
+        )).thenReturn(
+                new ByteArrayInputStream(transcriptBytes)
         );
 
-        when(llmService.summarize(transcript))
-                .thenReturn(newSummary);
+        when(objectStorageService.download(
+                ocrInfo.objectKey()
+        )).thenReturn(
+                new ByteArrayInputStream(ocrBytes)
+        );
 
-        StorageObjectInfo transcriptInfo =
-                new StorageObjectInfo(
-                        TRANSCRIPT_OBJECT_KEY,
-                        TRANSCRIPT_SHA256,
-                        100L
-                );
+        String expectedContext = """
+            [00:00:00.000 - 00:00:30.000]
+            语音：
+            学习Java
 
-        // 9. 执行Worker
+            画面文字：
+            [00:00:00.000] MySQL
+            """.stripTrailing();
+
+        when(llmService.summarize(expectedContext))
+                .thenReturn(expectedSummary);
+
         VideoSummary actualSummary =
                 ReflectionTestUtils.invokeMethod(
                         worker,
                         "executeLlmStage",
                         task,
                         transcriptInfo,
+                        ocrInfo,
                         EXECUTION_VERSION,
                         stageRecord
                 );
 
-        // 10. 验证结果
-        assertEquals(newSummary, actualSummary);
+        assertEquals(expectedSummary, actualSummary);
 
-        // 11. 验证历史阶段失效
-        verify(analysisTaskStageMapper)
-                .invalidateStage(
-                        TASK_ID,
-                        AnalysisTaskStageCode.LLM_ANALYSIS.getCode(),
-                        EXECUTION_VERSION,
-                        OLD_STAGE_VERSION,
-                        OLD_ATTEMPT_ID
-                );
+        // 验证旧阶段被作废
+        verify(analysisTaskStageMapper).invalidateStage(
+                TASK_ID,
+                AnalysisTaskStageCode.LLM_ANALYSIS.getCode(),
+                EXECUTION_VERSION,
+                OLD_STAGE_VERSION,
+                OLD_ATTEMPT_ID
+        );
 
-        // 12. 验证获取新的执行权
-        ArgumentCaptor<String> attemptIdCaptor =
-                ArgumentCaptor.forClass(String.class);
+        // 验证 LLM 确实重新分析
+        verify(llmService).summarize(expectedContext);
 
-        verify(analysisTaskStageMapper)
-                .claimStage(
-                        eq(TASK_ID),
-                        eq(AnalysisTaskStageCode.LLM_ANALYSIS.getCode()),
-                        eq(EXECUTION_VERSION),
-                        attemptIdCaptor.capture()
-                );
+        String resultJson =
+                objectMapper.writeValueAsString(expectedSummary);
 
-        String newAttemptId = attemptIdCaptor.getValue();
-
-        assertNotEquals(OLD_ATTEMPT_ID, newAttemptId);
-
-        // 13. 验证调用LLM
-        verify(llmService).summarize(transcript);
-
-        // 14. 验证提交阶段成功
-        verify(analysisTaskTransactionService)
-                .completeLlmStage(
-                        eq(TASK_ID),
-                        eq(EXECUTION_VERSION),
-                        eq(newAttemptId),
-                        eq(currentFingerprint),
-                        anyString()
-                );
-
-        // 15. 验证没有走历史结果复用
-        verify(analysisTaskTransactionService, never())
-                .completeLlmStageByReuse(
-                        anyLong(),
-                        anyInt(),
-                        anyInt(),
-                        anyString(),
-                        anyString(),
-                        anyString()
-                );
+        verify(analysisTaskTransactionService).completeLlmStage(
+                eq(TASK_ID),
+                eq(EXECUTION_VERSION),
+                anyString(),
+                eq(currentFingerprint),
+                eq(resultJson)
+        );
     }
 
 
@@ -477,4 +475,391 @@ class AnalysisTaskWorkerLlmStageTest {
                 digest.digest(jsonBytes)
         );
     }
+
+    private String expectedContextFingerprint(
+            String transcriptSha256,
+            String ocrSha256
+    ) throws Exception {
+
+        SiliconFlowProperties config =
+                (SiliconFlowProperties) ReflectionTestUtils.getField(
+                        worker,
+                        "siliconFlowProperties"
+                );
+
+        Map<String, String> parameters = Map.ofEntries(
+                Map.entry("transcriptSha256", transcriptSha256),
+                Map.entry("ocrSha256", ocrSha256),
+                Map.entry("provider", "siliconFlow"),
+                Map.entry("baseUrl", config.getBaseUrl()),
+                Map.entry("llmModel", config.getLlmModel()),
+                Map.entry(
+                        "llmTemperature",
+                        String.valueOf(config.getLlmTemperature())
+                ),
+                Map.entry(
+                        "llmMaxTokens",
+                        String.valueOf(config.getLlmMaxTokens())
+                ),
+                Map.entry("promptVersion", "video-summary-v2"),
+                Map.entry("schemaVersion", "video-summary-v1"),
+                Map.entry("fusionVersion", "video-context-v1"),
+                Map.entry("formatterVersion", "context-formatter-v1")
+        );
+
+        byte[] bytes = new ObjectMapper().writeValueAsBytes(
+                new TreeMap<>(parameters)
+        );
+
+        return HexFormat.of().formatHex(
+                MessageDigest.getInstance("SHA-256")
+                        .digest(bytes)
+        );
+    }
+
+    private AnalysisTask createRunningTask() {
+
+        AnalysisTask task = new AnalysisTask();
+
+        task.setId(TASK_ID);
+        task.setExecutionVersion(EXECUTION_VERSION);
+
+        return task;
+    }
+
+    private AnalysisTaskStageRecord createPendingLlmStage() {
+
+        AnalysisTaskStageRecord stageRecord =
+                new AnalysisTaskStageRecord();
+
+        stageRecord.setTaskId(TASK_ID);
+
+        stageRecord.setStageCode(
+                AnalysisTaskStageCode.LLM_ANALYSIS.getCode()
+        );
+
+        stageRecord.setStatus(
+                AnalysisTaskStageStatus.PENDING.getCode()
+        );
+
+        stageRecord.setExecutionVersion(EXECUTION_VERSION);
+
+        return stageRecord;
+    }
+
+    private void mockClaimLlmStage() {
+
+        when(analysisTaskStageMapper.claimStage(
+                eq(TASK_ID),
+                eq(AnalysisTaskStageCode.LLM_ANALYSIS.getCode()),
+                eq(EXECUTION_VERSION),
+                anyString()
+        )).thenReturn(1);
+    }
+
+    @Test
+    void shouldExecuteLlmWithStructuredTranscript() throws Exception {
+
+        String objectKey = "analysis/100/asr/2/test.json";
+
+        TranscriptDocument document = new TranscriptDocument(
+                TranscriptDocument.CURRENT_SCHEMA_VERSION,
+                List.of(
+                        new TranscriptSegment(0, 0, 10000, "学习Java"),
+                        new TranscriptSegment(1, 10000, 20000, " "),
+                        new TranscriptSegment(2, 20000, 30000, "学习MySQL")
+                )
+        );
+
+        byte[] jsonBytes = objectMapper.writeValueAsBytes(document);
+
+        StorageObjectInfo transcriptInfo = new StorageObjectInfo(
+                objectKey,
+                TRANSCRIPT_SHA256,
+                jsonBytes.length
+        );
+
+        // 构造合法的空白 OCR 产物
+        OCRDocument ocrDocument = new OCRDocument(
+                OCRDocument.CURRENT_SCHEMA_VERSION,
+                List.of(
+                        new OCRFrame(0, 0, "")
+                )
+        );
+
+        byte[] ocrBytes = objectMapper.writeValueAsBytes(ocrDocument);
+
+        StorageObjectInfo ocrInfo = new StorageObjectInfo(
+                "analysis/100/ocr/2/blank.json",
+                "b".repeat(64),
+                ocrBytes.length
+        );
+
+        mockClaimLlmStage();
+
+        when(objectStorageService.download(objectKey))
+                .thenReturn(new ByteArrayInputStream(jsonBytes));
+
+        when(objectStorageService.download(ocrInfo.objectKey()))
+                .thenReturn(new ByteArrayInputStream(ocrBytes));
+
+        VideoSummary expectedSummary = new VideoSummary(
+                "数据库与Java学习",
+                List.of("Java", "MySQL"),
+                List.of("数据库基础")
+        );
+
+        // 新版格式化后的上下文
+        String expectedContext = """
+            [00:00:00.000 - 00:00:10.000]
+            语音：
+            学习Java
+
+            [00:00:20.000 - 00:00:30.000]
+            语音：
+            学习MySQL
+            """.stripTrailing();
+
+        when(llmService.summarize(expectedContext))
+                .thenReturn(expectedSummary);
+
+        VideoSummary actualSummary = invokeContextLlmStage(
+                transcriptInfo,
+                ocrInfo
+        );
+
+        assertEquals(expectedSummary, actualSummary);
+
+        verify(llmService).summarize(expectedContext);
+
+        ArgumentCaptor<String> attemptIdCaptor =
+                ArgumentCaptor.forClass(String.class);
+
+        verify(analysisTaskStageMapper).claimStage(
+                eq(TASK_ID),
+                eq(AnalysisTaskStageCode.LLM_ANALYSIS.getCode()),
+                eq(EXECUTION_VERSION),
+                attemptIdCaptor.capture()
+        );
+
+        ArgumentCaptor<String> fingerprintCaptor =
+                ArgumentCaptor.forClass(String.class);
+
+        String expectedResultJson =
+                objectMapper.writeValueAsString(expectedSummary);
+
+        verify(analysisTaskTransactionService).completeLlmStage(
+                eq(TASK_ID),
+                eq(EXECUTION_VERSION),
+                eq(attemptIdCaptor.getValue()),
+                fingerprintCaptor.capture(),
+                eq(expectedResultJson)
+        );
+
+        assertTrue(
+                fingerprintCaptor.getValue().matches("[a-f0-9]{64}")
+        );
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "{}",
+
+            "{\"schemaVersion\":999,\"segments\":[]}",
+
+            "{\"schemaVersion\":1,\"segments\":[]}",
+
+            """
+            {
+              "schemaVersion":1,
+              "segments":[
+                {
+                  "startMs":0,
+                  "endMs":10000,
+                  "text":"缺少index"
+                }
+              ]
+            }
+            """,
+
+            """
+            {
+              "schemaVersion":1,
+              "segments":[
+                {
+                  "index":0,
+                  "startMs":10000,
+                  "endMs":5000,
+                  "text":"时间不合法"
+                }
+              ]
+            }
+            """,
+
+            "invalid-json"
+    })
+    void shouldRejectInvalidStructuredTranscript(String json)
+            throws Exception {
+
+        String objectKey = "analysis/100/asr/2/invalid.json";
+
+        byte[] bytes = json.getBytes(StandardCharsets.UTF_8);
+
+        StorageObjectInfo transcriptInfo = new StorageObjectInfo(
+                objectKey,
+                TRANSCRIPT_SHA256,
+                bytes.length
+        );
+
+        StorageObjectInfo ocrInfo = createBlankOcrInfo();
+
+        mockClaimLlmStage();
+
+        when(objectStorageService.download(objectKey))
+                .thenReturn(new ByteArrayInputStream(bytes));
+
+        BusinessException exception = assertThrows(
+                BusinessException.class,
+                () -> invokeContextLlmStage(
+                        transcriptInfo,
+                        ocrInfo
+                )
+        );
+
+        assertEquals(
+                ErrorCode.LLM_INVALID_INPUT,
+                exception.getErrorCode()
+        );
+
+        verifyNoInteractions(llmService);
+
+        // ASR 文档非法时，不应该继续读取 OCR
+        verify(objectStorageService, never())
+                .download(ocrInfo.objectKey());
+
+        verify(analysisTaskTransactionService, never())
+                .completeLlmStage(
+                        anyLong(),
+                        anyInt(),
+                        anyString(),
+                        anyString(),
+                        anyString()
+                );
+
+        verify(analysisTaskTransactionService).failStageExecution(
+                eq(TASK_ID),
+                eq(EXECUTION_VERSION),
+                eq(AnalysisTaskStageCode.LLM_ANALYSIS),
+                anyString(),
+                eq(ErrorCode.LLM_INVALID_INPUT.getCode()),
+                eq(ErrorCode.LLM_INVALID_INPUT.getMessage())
+        );
+    }
+
+    @Test
+    void shouldRejectUnsupportedTranscriptFormat() {
+
+        StorageObjectInfo transcriptInfo = new StorageObjectInfo(
+                "analysis/100/asr/2/test.xml",
+                TRANSCRIPT_SHA256,
+                100L
+        );
+
+        StorageObjectInfo ocrInfo = createBlankOcrInfo();
+
+        mockClaimLlmStage();
+
+        BusinessException exception = assertThrows(
+                BusinessException.class,
+                () -> invokeContextLlmStage(
+                        transcriptInfo,
+                        ocrInfo
+                )
+        );
+
+        assertEquals(
+                ErrorCode.LLM_INVALID_INPUT,
+                exception.getErrorCode()
+        );
+
+        verifyNoInteractions(
+                objectStorageService,
+                llmService
+        );
+
+        verify(analysisTaskTransactionService, never())
+                .completeLlmStage(
+                        anyLong(),
+                        anyInt(),
+                        anyString(),
+                        anyString(),
+                        anyString()
+                );
+
+        verify(analysisTaskTransactionService).failStageExecution(
+                eq(TASK_ID),
+                eq(EXECUTION_VERSION),
+                eq(AnalysisTaskStageCode.LLM_ANALYSIS),
+                anyString(),
+                eq(ErrorCode.LLM_INVALID_INPUT.getCode()),
+                eq(ErrorCode.LLM_INVALID_INPUT.getMessage())
+        );
+    }
+
+    private AnalysisTask createContextTestTask() {
+
+        AnalysisTask task = new AnalysisTask();
+
+        task.setId(TASK_ID);
+        task.setExecutionVersion(EXECUTION_VERSION);
+        task.setStatus(AnalysisTaskStatus.RUNNING.getCode());
+
+        return task;
+    }
+
+    private AnalysisTaskStageRecord createContextTestStage() {
+
+        AnalysisTaskStageRecord stageRecord =
+                new AnalysisTaskStageRecord();
+
+        stageRecord.setTaskId(TASK_ID);
+
+        stageRecord.setStageCode(
+                AnalysisTaskStageCode.LLM_ANALYSIS.getCode()
+        );
+
+        stageRecord.setStatus(
+                AnalysisTaskStageStatus.PENDING.getCode()
+        );
+
+        stageRecord.setExecutionVersion(0);
+
+        return stageRecord;
+    }
+
+    private StorageObjectInfo createBlankOcrInfo() {
+
+        return new StorageObjectInfo(
+                "analysis/100/ocr/2/blank.json",
+                "b".repeat(64),
+                100L
+        );
+    }
+
+    private VideoSummary invokeContextLlmStage(
+            StorageObjectInfo transcriptInfo,
+            StorageObjectInfo ocrInfo
+    ) {
+
+        return ReflectionTestUtils.invokeMethod(
+                worker,
+                "executeLlmStage",
+                createContextTestTask(),
+                transcriptInfo,
+                ocrInfo,
+                EXECUTION_VERSION,
+                createContextTestStage()
+        );
+    }
+
 }

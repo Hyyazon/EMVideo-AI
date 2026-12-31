@@ -13,6 +13,7 @@ import com.hyya.emvideoai.scheduler.AnalysisTaskWorker;
 import com.hyya.emvideoai.service.*;
 import com.hyya.emvideoai.support.AnalysisTaskExecutionRegistry;
 import com.hyya.emvideoai.support.AnalysisTaskTransactionService;
+import com.hyya.emvideoai.support.TranscriptArtifactReader;
 import io.minio.MinioClient;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -40,13 +41,16 @@ class AnalysisTaskWorkerLifecycleTest {
     private MediaProcessingService mediaProcessingService;
 
     @Mock
-    private ASRService asrService;
+    private SegmentedASRService segmentedASRService;
 
     @Mock
     private LLMService llmService;
 
     @Mock
     private ObjectMapper objectMapper;
+
+    @Mock
+    private TranscriptArtifactReader transcriptArtifactReader;
 
     @Mock
     private AnalysisTaskTransactionService analysisTaskTransactionService;
@@ -161,7 +165,7 @@ class AnalysisTaskWorkerLifecycleTest {
 
         // 不应继续调用耗时的外部服务
         verifyNoInteractions(mediaProcessingService);
-        verifyNoInteractions(asrService);
+        verifyNoInteractions(segmentedASRService);
         verifyNoInteractions(llmService);
         verifyNoInteractions(objectStorageService);
 
@@ -204,7 +208,7 @@ class AnalysisTaskWorkerLifecycleTest {
         // 不应该继续查询阶段或调用外部服务
         verifyNoInteractions(analysisTaskStageMapper);
         verifyNoInteractions(mediaProcessingService);
-        verifyNoInteractions(asrService);
+        verifyNoInteractions(segmentedASRService);
         verifyNoInteractions(llmService);
 
         verify(executionRegistry).unregister(TASK_ID);
@@ -391,7 +395,7 @@ class AnalysisTaskWorkerLifecycleTest {
         assertEquals(TaskDispatchResult.OBSOLETE, result);
 
         verifyNoInteractions(mediaMapper);
-        verifyNoInteractions(asrService);
+        verifyNoInteractions(segmentedASRService);
         verifyNoInteractions(llmService);
 
         verify(executionRegistry).unregister(TASK_ID);

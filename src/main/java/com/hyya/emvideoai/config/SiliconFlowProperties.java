@@ -51,4 +51,11 @@ public class SiliconFlowProperties {
 
     @NotNull
     private Boolean llmLogResponses;
+
+    @NotBlank
+    private String ocrModel = "deepseek-ai/DeepSeek-OCR";
+
+    @Positive
+    private int ocrMaxTokens = 2048;
+
 }

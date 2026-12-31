@@ -54,19 +54,22 @@ emvideo:
 
 ai:
   siliconflow:
-#    语音模型
+    # 语音模型
     base-url: https://api.siliconflow.cn/v1
     api-key: ${SILICONFLOW_API_KEY}
     asr-model: Qwen/Qwen3-ASR-1.7B
     connect-timeout: 10s
     read-timeout: 120s
-#    大语言模型
+    # 大语言模型
     llm-model: deepseek-ai/DeepSeek-V4.1-Flash
     llm-temperature: 0.3
     llm-max-tokens: 1024
     llm-timeout: 120s
     llm-log-requests: false
     llm-log-responses: false
+    # OCR 图像文字识别
+    ocr-model: deepseek-ai/DeepSeek-OCR
+    ocr-max-tokens: 2048
 
 app:
   scheduling:
