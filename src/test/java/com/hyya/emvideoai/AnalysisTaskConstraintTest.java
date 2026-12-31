@@ -244,6 +244,7 @@ class AnalysisTaskConstraintTest {
     }
 
     // 10. CHECK约束禁止非法执行阶段
+    // CHECK约束禁止非法执行阶段
     @Test
     void shouldRejectInvalidStage() {
 
@@ -254,12 +255,40 @@ class AnalysisTaskConstraintTest {
         DataAccessException exception = assertThrows(
                 DataAccessException.class,
                 () -> jdbcTemplate.update("""
-                        UPDATE analysis_task
-                        SET stage = 99
-                        WHERE media_id = ?
-                        """, mediaId)
+                    UPDATE analysis_task
+                    SET stage = 99
+                    WHERE media_id = ?
+                    """, mediaId)
         );
-        assertCheckConstraintViolation(exception, "chk_task_stage");
+
+        assertCheckConstraintViolation(
+                exception,
+                "chk_task_stage_v2"
+        );
+    }
+
+    @Test
+    void shouldAcceptOcrStage() {
+
+        long mediaId = newMediaId();
+
+        insertTask(mediaId, RUNNING);
+
+        int affectedRows = jdbcTemplate.update("""
+            UPDATE analysis_task
+            SET stage = 5
+            WHERE media_id = ?
+            """, mediaId);
+
+        assertEquals(1, affectedRows);
+
+        Integer stage = jdbcTemplate.queryForObject("""
+            SELECT stage
+            FROM analysis_task
+            WHERE media_id = ?
+            """, Integer.class, mediaId);
+
+        assertEquals(5, stage);
     }
 
     private static void assertCheckConstraintViolation(DataAccessException exception, String constraintName) {

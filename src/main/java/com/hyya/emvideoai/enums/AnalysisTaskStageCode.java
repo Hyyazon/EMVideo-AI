@@ -12,7 +12,9 @@ public enum AnalysisTaskStageCode {
 
     ASR(2, "语音转录"),
 
-    LLM_ANALYSIS(3, "内容分析");
+    LLM_ANALYSIS(3, "内容分析"),
+
+    OCR(4, "画面文字识别");
 
     private final int code;
 

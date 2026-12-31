@@ -238,6 +238,11 @@ class AnalysisTaskWorkerAsrStageTest {
                     "segmentSeconds",
                     String.valueOf(SEGMENT_SECONDS)
             );
+
+            parameters.put(
+                    "audioTimelineVersion",
+                    "timeline-v1"
+            );
         }
 
         return sha256(

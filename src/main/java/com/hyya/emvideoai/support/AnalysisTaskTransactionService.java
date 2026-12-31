@@ -1,8 +1,10 @@
 package com.hyya.emvideoai.support;
 
+import com.hyya.emvideoai.domain.dto.OCRDocument;
 import com.hyya.emvideoai.domain.dto.StorageObjectInfo;
 import com.hyya.emvideoai.domain.pojo.AnalysisTask;
 import com.hyya.emvideoai.domain.pojo.AnalysisTaskStageRecord;
+import com.hyya.emvideoai.domain.pojo.Media;
 import com.hyya.emvideoai.enums.AnalysisTaskStageCode;
 import com.hyya.emvideoai.enums.AnalysisTaskStageStatus;
 import com.hyya.emvideoai.enums.AnalysisTaskStatus;
@@ -11,12 +13,14 @@ import com.hyya.emvideoai.exception.BusinessException;
 import com.hyya.emvideoai.exception.TaskExecutionLostException;
 import com.hyya.emvideoai.mapper.AnalysisTaskMapper;
 import com.hyya.emvideoai.mapper.AnalysisTaskStageMapper;
+import com.hyya.emvideoai.service.VideoOCRService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 
 /**
@@ -406,5 +410,56 @@ public class AnalysisTaskTransactionService {
 
         return task;
     }
+
+    /**
+     * 完成OCR阶段
+     * @param taskId 任务ID
+     * @param executionVersion 执行版本
+     * @param attemptId 阶段执行实例
+     * @param inputFingerprint 输入指纹
+     * @param storageObjectInfo 输出存储对象信息
+     */
+    @Transactional(rollbackFor = Exception.class)
+    public void completeOcrStage(
+            Long taskId,
+            Integer executionVersion,
+            String attemptId,
+            String inputFingerprint,
+            StorageObjectInfo storageObjectInfo
+    ) {
+        // 参数校验
+        if (taskId == null || taskId <= 0
+                || executionVersion == null || executionVersion <= 0
+                || attemptId == null || attemptId.isBlank()
+                || inputFingerprint == null || inputFingerprint.isBlank()
+                || storageObjectInfo == null) {
+            throw new IllegalArgumentException("参数不合法");
+        }
+
+        // 检查storageObjectInfo
+        if (storageObjectInfo.objectKey() == null || storageObjectInfo.objectKey().isBlank()
+                || storageObjectInfo.sha256() == null || storageObjectInfo.sha256().isBlank()
+                || storageObjectInfo.size() <= 0) {
+            throw new IllegalArgumentException("storageObjectInfo 数据不合法");
+        }
+
+        // 调用completeStage
+        int completeStageAffectedRows = analysisTaskStageMapper.completeStage(
+                taskId,
+                AnalysisTaskStageCode.OCR.getCode(),
+                executionVersion,
+                attemptId,
+                storageObjectInfo.objectKey(),
+                storageObjectInfo.sha256(),
+                inputFingerprint,
+                storageObjectInfo.size()
+        );
+        if (completeStageAffectedRows != 1) {
+            throw new TaskExecutionLostException("任务执行丢失，taskId=" + taskId);
+        }
+
+    }
+
+
 
 }

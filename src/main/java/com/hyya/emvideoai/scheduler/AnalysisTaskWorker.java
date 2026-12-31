@@ -6,10 +6,7 @@ import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.hyya.emvideoai.config.MinioProperties;
 import com.hyya.emvideoai.config.SiliconFlowProperties;
-import com.hyya.emvideoai.domain.dto.StorageObjectInfo;
-import com.hyya.emvideoai.domain.dto.TranscriptDocument;
-import com.hyya.emvideoai.domain.dto.TranscriptSegment;
-import com.hyya.emvideoai.domain.dto.VideoSummary;
+import com.hyya.emvideoai.domain.dto.*;
 import com.hyya.emvideoai.domain.pojo.AnalysisTask;
 import com.hyya.emvideoai.domain.pojo.AnalysisTaskStageRecord;
 import com.hyya.emvideoai.domain.pojo.Media;
@@ -20,9 +17,7 @@ import com.hyya.emvideoai.mapper.AnalysisTaskMapper;
 import com.hyya.emvideoai.mapper.AnalysisTaskStageMapper;
 import com.hyya.emvideoai.mapper.MediaMapper;
 import com.hyya.emvideoai.service.*;
-import com.hyya.emvideoai.support.AnalysisTaskExecutionRegistry;
-import com.hyya.emvideoai.support.AnalysisTaskTransactionService;
-import com.hyya.emvideoai.support.TranscriptArtifactReader;
+import com.hyya.emvideoai.support.*;
 import io.minio.MinioClient;
 import io.minio.StatObjectArgs;
 import io.minio.StatObjectResponse;
@@ -81,6 +76,16 @@ public class AnalysisTaskWorker {
     private final SiliconFlowProperties siliconFlowProperties;
 
     private final TranscriptArtifactReader transcriptArtifactReader;
+
+    private final VideoOCRService videoOCRService;
+
+    private final OCRArtifactReader ocrArtifactReader;
+
+    private final VideoContextService videoContextService;
+
+    private final VideoContextFormatter videoContextFormatter;
+
+    private static final int OCR_INTERVAL_SECONDS = 5;
 
     private static final int ASR_SEGMENT_SECONDS = 30;
 
@@ -291,16 +296,27 @@ public class AnalysisTaskWorker {
                     stageMap.get(AnalysisTaskStageCode.ASR.getCode())
             );
 
-            // 6. 执行 LLM 阶段
+            // 5. 执行 OCR 阶段
+            StorageObjectInfo ocrInfo = executeOcrStage(
+                    task,
+                    media,
+                    executionVersion,
+                    stageMap.get(
+                            AnalysisTaskStageCode.OCR.getCode()
+                    )
+            );
+
+            // 7. 执行 LLM 阶段
             updateStage(taskId, executionVersion, AnalysisTaskStage.SUMMARIZING);
             executeLlmStage(
                     task,
                     transcriptInfo,
+                    ocrInfo,
                     executionVersion,
                     stageMap.get(AnalysisTaskStageCode.LLM_ANALYSIS.getCode())
             );
 
-            // 7. 记录任务完成日志
+            // 8. 记录任务完成日志
             log.info("任务执行完成，taskId={}, executionVersion={}",
                     taskId, executionVersion);
             // 注意：这里不再调用 markSucceeded()
@@ -537,7 +553,7 @@ public class AnalysisTaskWorker {
         }
 
         return switch (stageRecord.getStageCode()) {
-            case 1, 2 -> validateMinioObject(stageRecord);
+            case 1, 2, 4 -> validateMinioObject(stageRecord);
             case 3 -> validateLlmResult(task.getResultJson());
             default -> throw new IllegalStateException("未知的任务阶段");
         };
@@ -709,7 +725,7 @@ public class AnalysisTaskWorker {
         String inputFingerprint = generateInputFingerprint(Map.of(
                 "sourceSha256", media.getFileHash(),
                 "ffmpegVersion", ffmpegVersion,
-                "pipelineVersion", "audio-extraction-v1",
+                "pipelineVersion", "audio-extraction-v2",
                 "sampleRate", "16000",
                 "channels", "1",
                 "codec", "pcm_s16le",
@@ -927,7 +943,8 @@ public class AnalysisTaskWorker {
                 "asrModel", siliconFlowProperties.getAsrModel(),
                 "pipelineVersion", "asr-v2",
                 "schemaVersion", String.valueOf(TranscriptDocument.CURRENT_SCHEMA_VERSION),
-                "segmentSeconds", String.valueOf(ASR_SEGMENT_SECONDS)
+                "segmentSeconds", String.valueOf(ASR_SEGMENT_SECONDS),
+                "audioTimelineVersion", "timeline-v1"
         ));
 
         // 检查历史结果能否复用
@@ -1147,13 +1164,19 @@ public class AnalysisTaskWorker {
     private VideoSummary executeLlmStage(
             AnalysisTask task,
             StorageObjectInfo transcriptInfo,
+            StorageObjectInfo ocrInfo,
             Integer executionVersion,
             AnalysisTaskStageRecord stageRecord
     ){
 
         // 参数校验
-        if (task == null || transcriptInfo == null || stageRecord == null
-                || executionVersion == null) {
+        if (task == null
+                || transcriptInfo == null
+                || ocrInfo == null
+                || stageRecord == null
+                || executionVersion == null
+                || executionVersion <= 0) {
+
             throw new IllegalArgumentException("参数不合法");
         }
 
@@ -1180,20 +1203,86 @@ public class AnalysisTaskWorker {
             throw new IllegalArgumentException("阶段类型不匹配");
         }
 
-        if (transcriptInfo.sha256() == null || transcriptInfo.sha256().isBlank()
-                || transcriptInfo.objectKey() == null || transcriptInfo.objectKey().isBlank()) {
+        if (transcriptInfo.sha256() == null
+                || transcriptInfo.sha256().isBlank()
+                || transcriptInfo.objectKey() == null
+                || transcriptInfo.objectKey().isBlank()
+                || transcriptInfo.size() <= 0
+                || ocrInfo.sha256() == null
+                || ocrInfo.sha256().isBlank()
+                || ocrInfo.objectKey() == null
+                || ocrInfo.objectKey().isBlank()
+                || ocrInfo.size() <= 0) {
+
             throw new BusinessException(ErrorCode.INVALID_REQUEST);
         }
 
         // 生成LLM指纹
-        String inputFingerprint = generateInputFingerprint(Map.of(
-                "sourceSha256", transcriptInfo.sha256(),
-                "provider", "siliconFlow",
-                "baseUrl", siliconFlowProperties.getBaseUrl(),
-                "llmModel", siliconFlowProperties.getLlmModel(),
-                "promptVersion", "video-summary-v1",
-                "schemaVersion", "video-summary-v1"
-        ));
+        String inputFingerprint = generateInputFingerprint(
+                Map.ofEntries(
+                        Map.entry(
+                                "transcriptSha256",
+                                transcriptInfo.sha256()
+                        ),
+                        Map.entry(
+                                "ocrSha256",
+                                ocrInfo.sha256()
+                        ),
+                        Map.entry("provider", "siliconFlow"),
+                        Map.entry(
+                                "baseUrl",
+                                siliconFlowProperties.getBaseUrl()
+                        ),
+                        Map.entry(
+                                "llmModel",
+                                siliconFlowProperties.getLlmModel()
+                        ),
+                        Map.entry(
+                                "llmTemperature",
+                                String.valueOf(
+                                        siliconFlowProperties.getLlmTemperature()
+                                )
+                        ),
+                        Map.entry(
+                                "llmMaxTokens",
+                                String.valueOf(
+                                        siliconFlowProperties.getLlmMaxTokens()
+                                )
+                        ),
+                        Map.entry("promptVersion", "video-summary-v2"),
+                        Map.entry("schemaVersion", "video-summary-v1"),
+                        Map.entry("fusionVersion", "video-context-v1"),
+                        Map.entry("formatterVersion", "context-formatter-v1")
+                )
+        );
+
+        Integer stageVersion = stageRecord.getExecutionVersion();
+
+        if (stageVersion == null
+                || stageVersion < 0
+                || stageVersion > executionVersion) {
+
+            throw new BusinessException(
+                    ErrorCode.INTERNAL_SERVER_ERROR
+            );
+        }
+
+        boolean stageSucceeded = Objects.equals(
+                stageRecord.getStatus(),
+                AnalysisTaskStageStatus.SUCCESS.getCode()
+        );
+
+        // LLM 成功本应与主任务成功在同一个事务中完成
+        if (stageSucceeded
+                && (stageVersion <= 0
+                || stageVersion.equals(executionVersion)
+                || stageRecord.getAttemptId() == null
+                || stageRecord.getAttemptId().isBlank())) {
+
+            throw new BusinessException(
+                    ErrorCode.INTERNAL_SERVER_ERROR
+            );
+        }
 
         // 检查历史结果能否服用
         boolean canReuse = validateStageResult(
@@ -1237,18 +1326,8 @@ public class AnalysisTaskWorker {
                 AnalysisTaskStageStatus.SUCCESS.getCode()
         )) {
             // 只有旧版本的 SUCCESS 才允许失效
-            Integer stageVersion = stageRecord.getExecutionVersion();
-            if (stageVersion == null) {
-                throw new BusinessException(ErrorCode.INTERNAL_SERVER_ERROR);
-            }
             if (stageVersion.equals(executionVersion)) {
                 // 当前执行版本已经成功，但结果不可复用
-                throw new BusinessException(ErrorCode.INTERNAL_SERVER_ERROR);
-            }
-
-            if (stageVersion > executionVersion) {
-                // 阶段记录版本竟然比当前任务版本还大
-                // 属于数据状态异常
                 throw new BusinessException(ErrorCode.INTERNAL_SERVER_ERROR);
             }
 
@@ -1288,16 +1367,53 @@ public class AnalysisTaskWorker {
         // 执行LLM分析
         try {
 
-            // 1. 读取转录文本，兼容TXT和JSON
-            String transcript = readTranscriptText(transcriptInfo);
+            TranscriptDocument transcriptDocument;
+            OCRDocument ocrDocument;
 
-            // 2. 调用LLM进行分析
-            VideoSummary summary = llmService.summarize(transcript);
+            try {
 
-            // 3. 将摘要序列化为JSON
-            String resultJson = objectMapper.writeValueAsString(summary);
+                transcriptDocument = transcriptArtifactReader.readDocument(
+                        transcriptInfo.objectKey()
+                );
 
-            // 4. 在同一个事务中完成LLM阶段和主任务
+                ocrDocument = ocrArtifactReader.readDocument(
+                        ocrInfo.objectKey()
+                );
+
+            } catch (JsonProcessingException | IllegalArgumentException e) {
+
+                log.warn("LLM输入产物不合法，taskId={}", task.getId(), e);
+
+                throw new BusinessException(ErrorCode.LLM_INVALID_INPUT);
+            }
+
+            // 上下文融合
+            List<VideoContextSegment> contextSegments =
+                    videoContextService.fuse(
+                            transcriptDocument,
+                            ocrDocument
+                    );
+
+            // 上下文格式化
+            String context = videoContextFormatter.format(
+                    contextSegments
+            );
+
+            // 校验上下文
+            if (context == null || context.isBlank()) {
+                throw new BusinessException(
+                        ErrorCode.LLM_INVALID_INPUT
+                );
+            }
+
+            // 调用大模型
+            VideoSummary summary = llmService.summarize(context);
+
+            // 序列化结果
+            String resultJson =
+                    objectMapper.writeValueAsString(summary);
+
+            // 在同一个事务内完成 LLM 阶段和主任务
             analysisTaskTransactionService.completeLlmStage(
                     task.getId(),
                     executionVersion,
@@ -1306,8 +1422,8 @@ public class AnalysisTaskWorker {
                     resultJson
             );
 
-            // 5. 返回分析结果
             return summary;
+
 
         } catch (TaskExecutionLostException e) {
             throw e;
@@ -1369,6 +1485,280 @@ public class AnalysisTaskWorker {
             throw new BusinessException(
                     ErrorCode.LLM_INVALID_INPUT
             );
+        }
+
+    }
+
+    /**
+     * 执行OCR阶段
+     * @param task 任务
+     * @param media 媒体文件
+     * @param executionVersion 执行版本
+     * @param stageRecord 阶段记录
+     * @return 输出存储对象信息
+     */
+    private StorageObjectInfo executeOcrStage(
+            AnalysisTask task,
+            Media media,
+            Integer executionVersion,
+            AnalysisTaskStageRecord stageRecord
+    ) {
+
+        // 参数校验
+        if (task == null || media == null || stageRecord == null
+                || executionVersion == null) {
+            throw new IllegalArgumentException("参数不合法");
+        }
+
+        if (!Objects.equals(
+                task.getExecutionVersion(),
+                executionVersion
+        )) {
+            throw new TaskExecutionLostException(
+                    "任务执行版本不匹配，taskId=" + task.getId()
+            );
+        }
+
+        if (!Objects.equals(
+                task.getId(),
+                stageRecord.getTaskId()
+        )) {
+            throw new IllegalArgumentException("阶段记录所属任务不匹配");
+        }
+
+        if (!Objects.equals(
+                stageRecord.getStageCode(),
+                AnalysisTaskStageCode.OCR.getCode()
+        )) {
+            throw new IllegalArgumentException("阶段类型不匹配");
+        }
+
+        if (media.getFileHash() == null || media.getFileHash().isBlank()
+                || media.getObjectKey() == null || media.getObjectKey().isBlank()) {
+            throw new BusinessException(ErrorCode.INVALID_REQUEST);
+        }
+
+        // 生成OCR指纹
+        String inputFingerprint = generateInputFingerprint(Map.of(
+                "sourceSha256", media.getFileHash(),
+                "provider", "siliconFlow",
+                "baseUrl", siliconFlowProperties.getBaseUrl(),
+                "ocrModel", siliconFlowProperties.getOcrModel(),
+                "ocrMaxTokens", String.valueOf(siliconFlowProperties.getOcrMaxTokens()),
+                "ffmpegVersion", ffmpegVersion,
+                "intervalSeconds", String.valueOf(OCR_INTERVAL_SECONDS),
+                "promptVersion", "ocr-prompt-v1",
+                "pipelineVersion", "video-ocr-v1",
+                "schemaVersion", String.valueOf(OCRDocument.CURRENT_SCHEMA_VERSION)
+        ));
+
+        // 阶段版本校验
+        Integer stageVersion = stageRecord.getExecutionVersion();
+
+        if (stageVersion == null
+                || stageVersion < 0
+                || stageVersion > executionVersion) {
+
+            throw new BusinessException(
+                    ErrorCode.INTERNAL_SERVER_ERROR
+            );
+        }
+
+        // 历史结果复用
+        boolean canReuse = validateStageResult(
+                task,
+                stageRecord,
+                inputFingerprint
+        );
+
+        if (canReuse) {
+            return new StorageObjectInfo(
+                    stageRecord.getOutputObjectKey(),
+                    stageRecord.getOutputSha256(),
+                    stageRecord.getOutputSize()
+            );
+        }
+
+        if (Objects.equals(
+                stageRecord.getStatus(),
+                AnalysisTaskStageStatus.SUCCESS.getCode()
+        )) {
+            // 当前版本已经成功，但结果不可复用
+            if (stageVersion.equals(executionVersion)) {
+                throw new BusinessException(
+                        ErrorCode.INTERNAL_SERVER_ERROR
+                );
+            }
+            // 调用 invalidateStage()
+            // 如果不能复用，先处理历史成功结果的失效问题。
+            int invalidateStageAffectRows = analysisTaskStageMapper.invalidateStage(
+                    task.getId(),
+                    stageRecord.getStageCode(),
+                    executionVersion,
+                    stageRecord.getExecutionVersion(),
+                    stageRecord.getAttemptId()
+            );
+            // affectedRows 必须等于 1
+            if(invalidateStageAffectRows != 1){
+                throw new TaskExecutionLostException(
+                        "阶段失效失败，任务执行权可能已丢失，taskId=" + task.getId()
+                );
+            }
+        }
+
+        // 抢占阶段执行权
+        String attemptId = UUID.randomUUID().toString();
+
+        int affectedRows = analysisTaskStageMapper.claimStage(
+                task.getId(),
+                AnalysisTaskStageCode.OCR.getCode(),
+                executionVersion,
+                attemptId
+        );
+
+        if (affectedRows != 1) {
+            throw new TaskExecutionLostException(
+                    "OCR阶段执行权丢失，taskId=" + task.getId()
+            );
+        }
+
+        // 核心业务逻辑
+        Path tempVideo = null;
+        Path tempJson = null;
+
+        try {
+            tempVideo = Files.createTempFile("ocr-video-", ".tmp");
+
+            try (InputStream videoStream =
+                         objectStorageService.download(media.getObjectKey())) {
+
+                Files.copy(
+                        videoStream,
+                        tempVideo,
+                        StandardCopyOption.REPLACE_EXISTING
+                );
+
+            }
+
+            // 执行多帧OCR
+            List<OCRFrame> frames = videoOCRService.recognize(
+                    tempVideo,
+                    OCR_INTERVAL_SECONDS
+            );
+
+            // 构造OCRDocument
+            OCRDocument document = new OCRDocument(
+                    OCRDocument.CURRENT_SCHEMA_VERSION,
+                    frames
+            );
+
+            if (!OCRDocument.isValid(document)) {
+                throw new BusinessException(
+                        ErrorCode.OCR_INVALID_RESPONSE
+                );
+            }
+
+            // 序列化为JSON
+            tempJson = Files.createTempFile("ocr-result-", ".json");
+
+            objectMapper.writeValue(
+                    tempJson.toFile(),
+                    document
+            );
+
+            // 上传MinIO
+            String objectKey = String.format(
+                    Locale.ROOT,
+                    "analysis/%d/ocr/%d/%s.json",
+                    task.getId(),
+                    executionVersion,
+                    attemptId
+            );
+
+            StorageObjectInfo storageObjectInfo =
+                    objectStorageService.uploadWithChecksum(
+                            objectKey,
+                            tempJson,
+                            "application/json"
+                    );
+
+            // 提交OCR结果
+            analysisTaskTransactionService.completeOcrStage(
+                    task.getId(),
+                    executionVersion,
+                    attemptId,
+                    inputFingerprint,
+                    storageObjectInfo
+            );
+
+            return storageObjectInfo;
+
+        } catch (TaskExecutionLostException e) {
+
+            // 当前线程已经失去执行资格
+            log.warn(
+                    "OCR阶段执行权丢失，taskId={}, executionVersion={}, attemptId={}",
+                    task.getId(), executionVersion, attemptId
+            );
+
+            throw e;
+
+        } catch (BusinessException e) {
+
+            // 业务异常：使用原有错误码和错误信息
+            ErrorCode errorCode = e.getErrorCode();
+
+            log.warn(
+                    "OCR阶段业务执行失败，taskId={}, errorCode={}",
+                    task.getId(), errorCode.getCode()
+            );
+
+            safeFailStageExecution(
+                    task.getId(),
+                    executionVersion,
+                    AnalysisTaskStageCode.OCR,
+                    attemptId,
+                    errorCode
+            );
+
+            throw e;
+
+        } catch (Exception e) {
+
+            // 记录系统异常堆栈
+            log.error(
+                    "OCR阶段执行失败，taskId={}, executionVersion={}, attemptId={}",
+                    task.getId(), executionVersion, attemptId, e
+            );
+
+            // 使用通用系统错误码
+            ErrorCode errorCode = ErrorCode.INTERNAL_SERVER_ERROR;
+
+            // 安全标记阶段失败
+            safeFailStageExecution(
+                    task.getId(),
+                    executionVersion,
+                    AnalysisTaskStageCode.OCR,
+                    attemptId,
+                    errorCode
+            );
+
+            throw new RuntimeException("OCR阶段执行失败", e);
+        } finally {
+            if (tempVideo != null) {
+                try {
+                    Files.deleteIfExists(tempVideo);
+                } catch (IOException e) {
+                    log.error("临时文件清理失败{}", tempVideo, e);
+                }
+            }
+            if (tempJson != null) {
+                try {
+                    Files.deleteIfExists(tempJson);
+                } catch (IOException e) {
+                    log.error("临时文件清理失败{}", tempJson, e);
+                }
+            }
         }
 
     }

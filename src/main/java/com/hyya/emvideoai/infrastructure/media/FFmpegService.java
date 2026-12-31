@@ -1,6 +1,7 @@
 package com.hyya.emvideoai.infrastructure.media;
 
 import com.hyya.emvideoai.domain.dto.AudioSegment;
+import com.hyya.emvideoai.domain.dto.VideoFrame;
 import com.hyya.emvideoai.enums.ErrorCode;
 import com.hyya.emvideoai.exception.BusinessException;
 import com.hyya.emvideoai.infrastructure.process.ProcessExecutor;
@@ -17,6 +18,8 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.Semaphore;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.stream.Stream;
 
 @Slf4j
@@ -47,6 +50,10 @@ public class FFmpegService {
                 "-i", videoPath.toAbsolutePath().toString(),
                 "-map", "0:a:0",
                 "-vn",
+
+                // 新增：音频时间轴对齐
+                "-af", "aresample=16000:async=1:first_pts=0",
+
                 "-ac", "1",
                 "-ar", "16000",
                 "-c:a", "pcm_s16le",
@@ -263,6 +270,227 @@ public class FFmpegService {
         }
 
         return segments;
+    }
+
+    /**
+     * 从视频中提取帧
+     *
+     * @param videoPath 视频文件路径
+     * @param outputDirectory 输出目录
+     * @param intervalSeconds 帧间隔（秒）
+     * @return 帧列表
+     */
+    public List<VideoFrame> extractFrames(
+            Path videoPath,
+            Path outputDirectory,
+            int intervalSeconds
+    ){
+        // 参数校验
+        if (videoPath == null
+                || !Files.isRegularFile(videoPath)
+                || !Files.isReadable(videoPath)) {
+            throw new IllegalArgumentException("视频文件不存在或不可读");
+        }
+        if (outputDirectory == null
+                || !Files.isDirectory(outputDirectory)
+                || !Files.isWritable(outputDirectory)) {
+            throw new IllegalArgumentException("输出目录不存在或不可写");
+        }
+        if (intervalSeconds <= 0) {
+            log.warn("帧间隔必须大于0，intervalSeconds={}", intervalSeconds);
+            throw new IllegalArgumentException("帧间隔必须大于0");
+        }
+
+        // 构造参数
+        String filter = String.format(
+                Locale.ROOT,
+                "select='isnan(prev_selected_t)+gte(t-prev_selected_t,%d)',showinfo",
+                intervalSeconds
+        );
+
+        List<String> command = List.of(
+                "ffmpeg",
+                "-nostdin",
+                "-hide_banner",
+                "-loglevel", "info",
+                "-nostats",
+                "-n",
+                "-i", videoPath.toAbsolutePath().toString(),
+                "-map", "0:v:0",
+                "-an",
+                "-sn",
+                "-dn",
+                "-vf", filter,
+                "-fps_mode", "passthrough",
+                "-q:v", "2",
+                "-start_number", "0",
+                outputDirectory.resolve("frame-%03d.jpg")
+                        .toAbsolutePath().toString()
+        );
+
+        try {
+            if (Files.size(videoPath) <= 0) {
+                throw new IllegalArgumentException("视频文件为空");
+            }
+
+            try (Stream<Path> files = Files.list(outputDirectory)) {
+                if (files.findAny().isPresent()) {
+                    throw new IllegalArgumentException("输出目录必须为空");
+                }
+            }
+
+        } catch (IOException e) {
+            log.error("视频帧提取参数检查失败", e);
+            throw new BusinessException(
+                    ErrorCode.VIDEO_FRAME_EXTRACT_FAILED
+            );
+        }
+
+        // 尝试获取许可证
+        if (!semaphore.tryAcquire()) {
+            throw new BusinessException(ErrorCode.SERVER_BUSY);
+        }
+
+        // 尝试执行FFmpeg
+        try {
+            ProcessResult result =
+                    processExecutor.execute(command, TIMEOUT_SECONDS);
+
+            if (!result.isSuccess()) {
+                log.warn("视频帧提取失败，stderr={}", result.stderr());
+                throw new BusinessException(ErrorCode.VIDEO_FRAME_EXTRACT_FAILED);
+            }
+            return parseFrames(outputDirectory, result.stderr());
+        } catch (IOException e){
+            log.error("视频帧提取失败，videoPath={}", videoPath, e);
+            throw new BusinessException(ErrorCode.VIDEO_FRAME_EXTRACT_FAILED);
+        }
+        finally {
+            semaphore.release();
+        }
+
+    }
+
+    /**
+     * 解析视频帧
+     *
+     * @param outputDirectory 输出目录
+     * @param stderr FFmpeg标准错误输出
+     * @return 帧列表
+     */
+    private List<VideoFrame> parseFrames(
+            Path outputDirectory,
+            String stderr
+    ) throws IOException {
+
+        if (stderr == null || stderr.isBlank()) {
+            throw new IOException("FFmpeg帧日志为空");
+        }
+
+        Pattern pattern = Pattern.compile(
+                "\\bn:\\s*(\\d+).*?\\bpts_time:\\s*(\\S+)"
+        );
+
+        List<VideoFrame> frames = new ArrayList<>();
+
+        int order = 0;
+        long previousTimestampMs = -1;
+
+        for (String line : stderr.lines().toList()) {
+
+            // 只处理 showinfo 中包含帧序号的日志
+            if (!line.contains("showinfo")
+                    || !line.contains(" n:")) {
+                continue;
+            }
+
+            Matcher matcher = pattern.matcher(line);
+
+            if (!matcher.find()) {
+                throw new IOException("帧日志格式不合法");
+            }
+
+            int index;
+            double timestampSeconds;
+
+            // 解析数字
+            try {
+                index = Integer.parseInt(matcher.group(1));
+
+                timestampSeconds =
+                        Double.parseDouble(matcher.group(2));
+
+            } catch (NumberFormatException e) {
+                throw new IOException("帧日志数字格式错误", e);
+            }
+
+            // 校验序号
+            if (index != order) {
+                throw new IOException("帧序号不合法");
+            }
+
+            // 校验原始时间
+            if (!Double.isFinite(timestampSeconds)
+                    || timestampSeconds < 0
+                    || timestampSeconds >= Long.MAX_VALUE / 1000.0) {
+                throw new IOException("帧时间范围不合法");
+            }
+
+            long timestampMs =
+                    Math.round(timestampSeconds * 1000);
+
+            // 校验时间戳严格递增
+            if (timestampMs <= previousTimestampMs) {
+                throw new IOException("帧时间戳必须严格递增");
+            }
+
+            // 构造图片文件路径
+            String fileName = String.format(
+                    Locale.ROOT,
+                    "frame-%03d.jpg",
+                    index
+            );
+
+            Path imagePath = outputDirectory
+                    .resolve(fileName)
+                    .toAbsolutePath();
+
+            // 校验图片文件
+            if (!Files.isRegularFile(imagePath)
+                    || !Files.isReadable(imagePath)
+                    || Files.size(imagePath) <= 0) {
+                throw new IOException("帧文件不存在、不可读或为空");
+            }
+
+            // 构造结构化对象
+            frames.add(
+                    new VideoFrame(
+                            index,
+                            imagePath,
+                            timestampMs
+                    )
+            );
+
+            previousTimestampMs = timestampMs;
+            order++;
+        }
+
+        // 校验解析结果非空
+        if (frames.isEmpty()) {
+            throw new IOException("未提取到有效视频帧");
+        }
+
+        // 校验输出目录中的产物数量
+        try (Stream<Path> files = Files.list(outputDirectory)) {
+
+            long fileCount = files.count();
+
+            if (fileCount != frames.size()) {
+                throw new IOException("图片数量与帧记录数量不一致");
+            }
+        }
+
+        return frames;
     }
 
 }

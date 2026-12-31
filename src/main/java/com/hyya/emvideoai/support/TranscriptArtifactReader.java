@@ -24,6 +24,13 @@ public class TranscriptArtifactReader {
 
     private final ObjectMapper objectMapper;
 
+    /**
+     * 读取转录产物
+     *
+     * @param objectKey 转录产物在对象存储中的路径
+     * @return 转录产物的纯文本内容
+     * @throws IOException 如果读取失败
+     */
     public String readPlainText(String objectKey) throws IOException {
         // 校验objectKey
         if (objectKey == null || objectKey.isEmpty()) {
@@ -55,12 +62,9 @@ public class TranscriptArtifactReader {
             // 2. 读取新版JSON产物
             TranscriptDocument document = objectMapper
                     .readerFor(TranscriptDocument.class)
-                    .with(
-                            DeserializationFeature.FAIL_ON_MISSING_CREATOR_PROPERTIES,
-                            DeserializationFeature.FAIL_ON_NULL_CREATOR_PROPERTIES,
-                            DeserializationFeature.FAIL_ON_NULL_FOR_PRIMITIVES,
-                            DeserializationFeature.FAIL_ON_TRAILING_TOKENS
-                    )
+                    .with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
+                    .with(DeserializationFeature.FAIL_ON_MISSING_CREATOR_PROPERTIES)
+                    .with(DeserializationFeature.FAIL_ON_NULL_FOR_PRIMITIVES)
                     .readValue(inputStream);
 
             // 3. 校验结构化转录文档
@@ -73,4 +77,45 @@ public class TranscriptArtifactReader {
         }
 
     }
+
+    /**
+     * 读取转录产物(含OCR)
+     *
+     * @param objectKey 转录产物在对象存储中的路径
+     * @return 转录产物的结构化内容
+     * @throws IOException 如果读取失败
+     */
+    public TranscriptDocument readDocument(
+            String objectKey
+    ) throws IOException {
+
+        if (objectKey == null
+                || objectKey.isBlank()
+                || !objectKey.endsWith(".json")) {
+
+            throw new IllegalArgumentException(
+                    "结构化转录产物路径不合法"
+            );
+        }
+
+        try (InputStream inputStream =
+                     objectStorageService.download(objectKey)) {
+
+            TranscriptDocument document = objectMapper
+                    .readerFor(TranscriptDocument.class)
+                    .with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
+                    .with(DeserializationFeature.FAIL_ON_MISSING_CREATOR_PROPERTIES)
+                    .with(DeserializationFeature.FAIL_ON_NULL_FOR_PRIMITIVES)
+                    .readValue(inputStream);
+
+            if (!TranscriptDocument.isValid(document)) {
+                throw new IllegalArgumentException(
+                        "转录文档不合法"
+                );
+            }
+
+            return document;
+        }
+    }
+
 }

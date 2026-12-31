@@ -471,7 +471,7 @@ class AnalysisTaskServiceTest {
             assertNotNull(analysisTaskMapper.selectById(id));
 
             // 确认三个阶段已经创建
-            assertEquals(3L,
+            assertEquals(4L,
                     analysisTaskStageMapper.selectCount(
                             new LambdaQueryWrapper<AnalysisTaskStageRecord>()
                                     .eq(AnalysisTaskStageRecord::getTaskId, id)
